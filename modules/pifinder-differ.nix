@@ -101,6 +101,17 @@ in
       '';
     };
 
+    packCacheUrls = lib.mkOption {
+      type = lib.types.listOf lib.types.str;
+      default = [ ];
+      example = [ "https://pifinder-packs.s3.us-west-1.amazonaws.com" ];
+      description = ''
+        Plain binary caches that hold the data packs (PiFinder ADR 0040).
+        The differ reads their narinfos and NARs, and a path in one of them
+        can be the target of an update session, like a toplevel in Attic.
+      '';
+    };
+
     memoryHigh = lib.mkOption {
       type = lib.types.str;
       default = "2500M";
@@ -174,7 +185,8 @@ in
       after = [ "network-online.target" "atticd.service" ];
       wants = [ "network-online.target" ];
 
-      # curl fetches NARs from loopback atticd and from cache.nixos.org, zstd
+      # curl fetches NARs from loopback atticd, cache.nixos.org and the pack
+      # caches, zstd
       # patches, xz/bzip2 decode upstream NARs, df disk guard.
       path = [ pkgs.curl pkgs.zstd pkgs.xz pkgs.bzip2 pkgs.coreutils pkgs.bash ];
 
@@ -186,6 +198,7 @@ in
         DIFFER_ATTIC_DB = "/var/lib/atticd/server.db";
         DIFFER_CACHES = lib.concatStringsSep " " cfg.caches;
         DIFFER_UPSTREAM_URL = cfg.upstreamUrl;
+        DIFFER_PACK_CACHES = lib.concatStringsSep " " cfg.packCacheUrls;
         # The release lane's working set is about 1 GiB per toplevel diff, so
         # the 10 GiB default holds about 10 diffs.
         DIFFER_NAR_CACHE_BYTES = toString cfg.narCacheBytes;

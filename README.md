@@ -66,6 +66,12 @@ What the modules do:
 The differ must run on the same host as Attic: it reads the Attic database
 and fetches NARs from Attic over loopback.
 
+**Data packs:** the data packs (PiFinder ADR 0040) are not in Attic. CI puts
+them in a plain binary cache, for example a public S3 bucket, and devices
+download them from there. Set `services.pifinder-differ.packCacheUrls` to
+that cache. The differ then makes patches between two versions of a pack
+shard, and fetches each shard from the cache one time.
+
 ## Developing the differ
 
 ```

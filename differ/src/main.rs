@@ -514,26 +514,57 @@ async fn upstream_objects(app: &App, hashes: &[String]) -> Result<HashMap<String
         }
         fetch.push(h);
     }
-    // Then each cache in order asks for the hashes that the caches before it
-    // do not have. A hash that no cache has is remembered as not there.
-    for upstream in &app.upstreams {
-        if fetch.is_empty() {
-            break;
-        }
-        let mut absent = Vec::new();
-        for batch in fetch.chunks(UPSTREAM_BATCH) {
-            let (got, not_there) = upstream_fetch(app, upstream, batch).await?;
-            for (h, obj) in got {
-                found.insert(h, obj);
-            }
-            absent.extend(not_there);
-        }
-        fetch = absent;
-    }
-    for h in fetch {
+    let (fetched, absent) =
+        fetch_across_upstreams(&app.upstreams, fetch, |upstream, batch| async move {
+            upstream_fetch(app, upstream, &batch).await
+        })
+        .await?;
+    found.extend(fetched);
+    for h in absent {
         upstream_remember(app, &h, None);
     }
     Ok(found)
+}
+
+/// Ask each upstream in order for the hashes not found in the caches before
+/// it. Returns the found objects and the hashes that every cache answered
+/// 404/403 for; a transient error from one cache still lets later caches
+/// answer and prevents negative caching if none do.
+async fn fetch_across_upstreams<'a, U, F, Fut>(
+    upstreams: &'a [U],
+    mut fetch: Vec<String>,
+    mut fetch_one: F,
+) -> Result<(HashMap<String, StoreObject>, Vec<String>)>
+where
+    F: FnMut(&'a U, Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<(String, StoreObject)>, Vec<String>)>>,
+{
+    let mut found: HashMap<String, StoreObject> = HashMap::new();
+    let mut absent_everywhere: HashSet<String> = fetch.iter().cloned().collect();
+    for upstream in upstreams {
+        if fetch.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for batch in fetch.chunks(UPSTREAM_BATCH) {
+            let (got, not_there) = fetch_one(upstream, batch.to_vec()).await?;
+            let got_set: HashSet<String> = got.iter().map(|(h, _)| h.clone()).collect();
+            let absent_set: HashSet<String> = not_there.into_iter().collect();
+            for (h, obj) in got {
+                found.insert(h, obj);
+            }
+            for h in batch {
+                if !got_set.contains(h) {
+                    next.push(h.clone());
+                }
+                if !absent_set.contains(h) {
+                    absent_everywhere.remove(h);
+                }
+            }
+        }
+        fetch = next;
+    }
+    Ok((found, absent_everywhere.into_iter().collect()))
 }
 
 fn upstream_remember(app: &App, sph: &str, obj: Option<StoreObject>) {
@@ -2210,5 +2241,64 @@ mod tests {
         ] {
             assert!(!blob_name_ok(&bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_across_upstreams_falls_through_transient_errors() {
+        let upstreams = [
+            upstream("https://cache.nixos.org", false),
+            upstream("https://packs.example.org", true),
+        ];
+        // h_first: 200 on cache 0 (cache 1 should not be queried)
+        // h_err_then_hit: 5xx on cache 0, 200 on cache 1 (must still reach cache 1)
+        // h_err_then_404: 5xx on cache 0, 404 on cache 1 (must not negatively cache)
+        // h_404_then_err: 404 on cache 0, 5xx on cache 1 (must not negatively cache)
+        // h_404_everywhere: 404 on both caches (must negatively cache)
+        let h_first = "00000000000000000000000000000001".to_string();
+        let h_err_then_hit = "00000000000000000000000000000002".to_string();
+        let h_err_then_404 = "00000000000000000000000000000003".to_string();
+        let h_404_then_err = "00000000000000000000000000000004".to_string();
+        let h_404_everywhere = "00000000000000000000000000000005".to_string();
+        let all = vec![
+            h_first.clone(),
+            h_err_then_hit.clone(),
+            h_err_then_404.clone(),
+            h_404_then_err.clone(),
+            h_404_everywhere.clone(),
+        ];
+
+        let mut queried: Vec<(String, Vec<String>)> = Vec::new();
+        let (found, absent) = fetch_across_upstreams(&upstreams, all, |u, batch| {
+            queried.push((u.url.clone(), batch.clone()));
+            let mut got = Vec::new();
+            let mut not_there = Vec::new();
+            for h in &batch {
+                if !u.targets {
+                    if h == &h_first {
+                        got.push((h.clone(), parse_narinfo(&narinfo(h, "nar/a.nar.xz"), h, u).unwrap()));
+                    } else if h == &h_404_then_err || h == &h_404_everywhere {
+                        not_there.push(h.clone());
+                    }
+                    // h_err_then_hit and h_err_then_404 simulate 5xx/timeout (in neither list).
+                } else if h == &h_err_then_hit {
+                    got.push((h.clone(), parse_narinfo(&narinfo(h, "nar/b.nar.zst"), h, u).unwrap()));
+                } else if h == &h_err_then_404 || h == &h_404_everywhere {
+                    not_there.push(h.clone());
+                }
+                // h_404_then_err simulates 5xx/timeout on cache 1.
+            }
+            async move { Ok((got, not_there)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(queried.len(), 2);
+        assert!(!queried[1].1.contains(&h_first));
+        assert!(queried[1].1.contains(&h_err_then_hit));
+        assert!(found.contains_key(&h_first));
+        assert!(found.contains_key(&h_err_then_hit));
+        assert!(session_target(&found[&h_err_then_hit]));
+        assert_eq!(found.len(), 2);
+        assert_eq!(absent, vec![h_404_everywhere]);
     }
 }

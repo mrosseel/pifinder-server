@@ -12,9 +12,20 @@ cache.pifinder.eu {
   reverse_proxy 127.0.0.1:8080 {
     # Don't buffer request bodies — push uploads can be many MB.
     flush_interval -1
+    transport http {
+      # At most 16 requests to atticd at the same time, for all clients
+      # together. A request over the limit waits for a free connection.
+      max_conns_per_host 16
+    }
   }
 }
 ```
+
+Each NAR that a client downloads is also a NAR that atticd fetches from S3
+and joins from chunks. Without a limit, many devices at the same time can
+stop the server. The module sets the limit with `maxConnections`, and gives
+atticd a lower CPU and disk priority and a memory limit (`memoryHigh`,
+`memoryMax`).
 
 ## deltas.pifinder.eu → pifinder-differ (127.0.0.1:8090)
 

@@ -81,6 +81,33 @@ in
       default = true;
       description = "Write the Caddy vhost for `domain` (and enable Caddy).";
     };
+
+    # Limits, so that many devices or one bad client cannot stop the server.
+    # Each NAR that a client downloads is also a NAR that atticd fetches from
+    # S3 and joins from chunks. The differ reads atticd on loopback, not
+    # through Caddy, so maxConnections does not apply to it.
+    maxConnections = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 16;
+      description = ''
+        The maximum number of requests that Caddy sends to atticd at the
+        same time, for all clients together. A request over the limit waits
+        in Caddy until a request ends. A device downloads one NAR after the
+        other, so the limit makes downloads slower, not failed.
+      '';
+    };
+
+    memoryHigh = lib.mkOption {
+      type = lib.types.str;
+      default = "1500M";
+      description = "systemd MemoryHigh of atticd: above it, the kernel slows atticd down.";
+    };
+
+    memoryMax = lib.mkOption {
+      type = lib.types.str;
+      default = "3G";
+      description = "systemd MemoryMax of atticd: above it, the kernel stops atticd and systemd starts it again.";
+    };
   };
 
   config = lib.mkIf cfg.enable {
@@ -115,6 +142,16 @@ in
           interval = "1 day";
         };
       };
+    };
+
+    # atticd shares the server with other services. Under load it gets less
+    # CPU and disk time than they do, and it cannot use all the memory.
+    systemd.services.atticd.serviceConfig = {
+      Nice = 10;
+      CPUWeight = 50;
+      IOWeight = 50;
+      MemoryHigh = cfg.memoryHigh;
+      MemoryMax = cfg.memoryMax;
     };
 
     # Bootstrap the RS256 JWT secret on first start. Idempotent: only runs
@@ -322,6 +359,10 @@ in
         reverse_proxy ${loopback} {
           # Don't buffer request bodies: push uploads can be many MB.
           flush_interval -1
+          transport http {
+            # A request over the limit waits for a free connection.
+            max_conns_per_host ${toString cfg.maxConnections}
+          }
         }
       '';
     };

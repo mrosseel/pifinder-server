@@ -39,7 +39,7 @@ nixos-anywhere erases `/dev/nvme0n1`. After the reboot, log in with
 
 ## 3. Check the empty host
 
-- `systemctl status atticd` shows `ConditionPathExists=/var/lib/private/atticd/server.db was not met`.
+- `systemctl status atticd` shows `ConditionPathExists=/var/lib/atticd/server.db was not met`.
   This is correct. The cache services stay off until the state from step 4 is
   in place. Without that state, the bootstrap units would make new signing
   keys, and no device trusts them.
@@ -62,10 +62,12 @@ S3 bucket at a time.
    ```bash
    sudo systemctl stop pifinder-differ-warm.timer pifinder-differ atticd
    ```
-3. From a machine that can log in to both servers, copy the state:
+3. From a machine that can log in to both servers, copy the state and link
+   `/var/lib/atticd` to it (matching systemd's `DynamicUser` layout so the
+   bootstrap units see the copied `env` before `atticd` starts):
    ```bash
    ssh mike@pifinder.eu 'sudo tar -C /var/lib/private -czf - atticd' \
-     | ssh mike@<elastic-ip> 'sudo install -d -m 0700 /var/lib/private && sudo tar -C /var/lib/private -xzf -'
+     | ssh mike@<elastic-ip> 'sudo install -d -m 0700 /var/lib/private && sudo tar -C /var/lib/private -xzf - && sudo ln -sfn private/atticd /var/lib/atticd'
    ```
    The copy holds `server.db` with the cache signing keys, and `env` with the
    JWT secret and the S3 keys. So `ATTIC_TOKEN` and the device trust do not

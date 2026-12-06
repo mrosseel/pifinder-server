@@ -58,10 +58,12 @@ in
   services.pifinder-differ.workers = 1;
 
   # The cache state (the database with the signing keys, and the JWT secret
-  # in env) comes from the current server. Until it is in place, none of
-  # these units start. On an empty disk the bootstrap units would make new
-  # signing keys that no device trusts. Also, a second atticd must not run
-  # its GC on the same S3 bucket.
+  # in env) comes from the current server. Until it and the /var/lib/atticd
+  # symlink are in place, none of these units start. On an empty disk the
+  # bootstrap units would make new signing keys that no device trusts, and
+  # without the symlink atticd-bootstrap-secret would see /var/lib/atticd/env
+  # as missing and create a plain directory there. Also, a second atticd must
+  # not run its GC on the same S3 bucket.
   systemd.services = lib.genAttrs [
     "atticd"
     "atticd-bootstrap-secret"
@@ -71,7 +73,7 @@ in
     "atticd-set-dev-retention"
     "pifinder-differ"
     "pifinder-differ-warm"
-  ] (_: { unitConfig.ConditionPathExists = [ "/var/lib/private/atticd/server.db" ]; });
+  ] (_: { unitConfig.ConditionPathExists = [ "/var/lib/atticd/server.db" ]; });
 
   system.stateVersion = "26.05";
 }

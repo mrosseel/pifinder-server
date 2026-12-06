@@ -9,8 +9,11 @@
 //   - candidate bases are ranked by FastCDC chunk overlap (Jaccard) straight
 //     from the DB — no bytes fetched to pick a winner. Upstream paths have no
 //     chunk list and rank by NAR size closeness;
+//   - data packs (PiFinder ADR 0040) are in plain binary caches, the pack
+//     caches. Their paths can be the target of a session, like a toplevel in
+//     attic;
 //   - NAR bytes are fetched from atticd over loopback or from the upstream
-//     cache, and patched NAR-to-NAR with zstd --patch-from. NARs are
+//     and pack caches, and patched NAR-to-NAR with zstd --patch-from. NARs are
 //     canonical on both ends (`nix-store --dump` on the device), so no
 //     export-stream/deriver nondeterminism.
 //
@@ -106,7 +109,7 @@ const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
 // naming its target toplevel, and the session's request budget is derived
 // from that closure's real size — exactly what a legitimate upgrade needs,
 // NAT-friendly (every device behind one hotspot gets its own budget), and
-// useless to inflate (targets must exist in the attic DB).
+// useless to inflate (targets must exist in the attic DB or a pack cache).
 //
 // The only per-IP bucket left guards the cheap unauthenticated routes
 // (/update-start minting and /health). Loopback traffic (no X-Forwarded-For,
@@ -133,9 +136,9 @@ struct App {
     attic_url: String,
     attic_db: PathBuf,
     caches: Vec<String>,
-    // Upstream binary cache for paths attic does not hold; empty = off.
-    upstream_url: String,
-    upstream_dir: PathBuf, // narinfo files, one per store path hash
+    // Plain binary caches for paths attic does not hold, in lookup order:
+    // the upstream cache, then the pack caches. Empty = off.
+    upstreams: Vec<Upstream>,
     // Upstream lookups: Some = found, None = not there (expires after
     // UPSTREAM_NEGATIVE_TTL). Bounded by UPSTREAM_MEM_MAX.
     upstream_mem: Mutex<HashMap<String, (Instant, Option<StoreObject>)>>,
@@ -161,6 +164,15 @@ struct App {
     // toplevel. Bounded by MAX_CLOSURES.
     closures: Mutex<HashMap<String, ToplevelClosure>>,
     rate_limited: AtomicU64,
+}
+
+// A plain binary cache that the differ reads narinfos and NARs from.
+struct Upstream {
+    url: String,  // no trailing slash
+    dir: PathBuf, // its narinfo files, one per store path hash
+    // Its paths can be the target of a session. True for a pack cache, false
+    // for cache.nixos.org, so that no session can target any nixpkgs path.
+    targets: bool,
 }
 
 #[derive(Clone)]
@@ -239,8 +251,9 @@ struct PairMeta {
 enum Origin {
     // A row of attic's `object` × `nar` tables.
     Attic { cache: String, nar_id: i64 },
-    // The upstream cache; `url` is relative to upstream_url.
-    Upstream { url: String, compression: String },
+    // A plain binary cache: the full NAR URL, and whether the path can be
+    // the target of a session (see Upstream).
+    Upstream { url: String, compression: String, targets: bool },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -423,9 +436,9 @@ fn attic_object(app: &App, sph: &str) -> Result<Option<StoreObject>> {
 
 // ---------------------------------------------------------------- upstream
 
-/// Parse an upstream .narinfo. None if it is not for `sph` or lacks a field
-/// the differ needs.
-fn parse_narinfo(text: &str, sph: &str) -> Option<StoreObject> {
+/// Parse a .narinfo of `upstream`. None if it is not for `sph` or lacks a
+/// field the differ needs.
+fn parse_narinfo(text: &str, sph: &str, upstream: &Upstream) -> Option<StoreObject> {
     let field = |k: &str| {
         text.lines()
             .find_map(|l| l.strip_prefix(k).and_then(|v| v.strip_prefix(": ")))
@@ -451,19 +464,20 @@ fn parse_narinfo(text: &str, sph: &str) -> Option<StoreObject> {
         deriver,
         nar_size,
         origin: Origin::Upstream {
-            url,
+            url: format!("{}/{url}", upstream.url),
             compression: field("Compression").unwrap_or_else(|| "none".into()),
+            targets: upstream.targets,
         },
     })
 }
 
 /// Upstream objects for `hashes`, from memory, the narinfo files on disk,
-/// or the upstream cache. A narinfo never changes for a store path hash, so
-/// a found one is kept on disk for good. Hashes that are not upstream, or
-/// that failed to fetch, are left out of the result.
+/// or the upstream caches in order. A narinfo never changes for a store path
+/// hash, so a found one is kept on disk for good. Hashes that no cache has,
+/// or that failed to fetch, are left out of the result.
 async fn upstream_objects(app: &App, hashes: &[String]) -> Result<HashMap<String, StoreObject>> {
     let mut found: HashMap<String, StoreObject> = HashMap::new();
-    if app.upstream_url.is_empty() {
+    if app.upstreams.is_empty() {
         return Ok(found);
     }
     let mut todo: Vec<String> = Vec::new();
@@ -480,29 +494,77 @@ async fn upstream_objects(app: &App, hashes: &[String]) -> Result<HashMap<String
             }
         }
     }
+    // The files on disk of every cache first, so that a known pack path
+    // costs no lookup in the caches before it.
     let mut fetch: Vec<String> = Vec::new();
-    for h in todo {
-        let file = app.upstream_dir.join(format!("{h}.narinfo"));
-        match tokio::fs::read_to_string(&file).await {
-            Ok(text) => match parse_narinfo(&text, &h) {
+    'hash: for h in todo {
+        for upstream in &app.upstreams {
+            let file = upstream.dir.join(format!("{h}.narinfo"));
+            let Ok(text) = tokio::fs::read_to_string(&file).await else { continue };
+            match parse_narinfo(&text, &h, upstream) {
                 Some(obj) => {
                     upstream_remember(app, &h, Some(obj.clone()));
                     found.insert(h, obj);
+                    continue 'hash;
                 }
                 None => {
                     let _ = tokio::fs::remove_file(&file).await;
-                    fetch.push(h);
                 }
-            },
-            Err(_) => fetch.push(h),
+            }
         }
+        fetch.push(h);
     }
-    for batch in fetch.chunks(UPSTREAM_BATCH) {
-        for (h, obj) in upstream_fetch(app, batch).await? {
-            found.insert(h, obj);
-        }
+    let (fetched, absent) =
+        fetch_across_upstreams(&app.upstreams, fetch, |upstream, batch| async move {
+            upstream_fetch(app, upstream, &batch).await
+        })
+        .await?;
+    found.extend(fetched);
+    for h in absent {
+        upstream_remember(app, &h, None);
     }
     Ok(found)
+}
+
+/// Ask each upstream in order for the hashes not found in the caches before
+/// it. Returns the found objects and the hashes that every cache answered
+/// 404/403 for; a transient error from one cache still lets later caches
+/// answer and prevents negative caching if none do.
+async fn fetch_across_upstreams<'a, U, F, Fut>(
+    upstreams: &'a [U],
+    mut fetch: Vec<String>,
+    mut fetch_one: F,
+) -> Result<(HashMap<String, StoreObject>, Vec<String>)>
+where
+    F: FnMut(&'a U, Vec<String>) -> Fut,
+    Fut: std::future::Future<Output = Result<(Vec<(String, StoreObject)>, Vec<String>)>>,
+{
+    let mut found: HashMap<String, StoreObject> = HashMap::new();
+    let mut absent_everywhere: HashSet<String> = fetch.iter().cloned().collect();
+    for upstream in upstreams {
+        if fetch.is_empty() {
+            break;
+        }
+        let mut next = Vec::new();
+        for batch in fetch.chunks(UPSTREAM_BATCH) {
+            let (got, not_there) = fetch_one(upstream, batch.to_vec()).await?;
+            let got_set: HashSet<String> = got.iter().map(|(h, _)| h.clone()).collect();
+            let absent_set: HashSet<String> = not_there.into_iter().collect();
+            for (h, obj) in got {
+                found.insert(h, obj);
+            }
+            for h in batch {
+                if !got_set.contains(h) {
+                    next.push(h.clone());
+                }
+                if !absent_set.contains(h) {
+                    absent_everywhere.remove(h);
+                }
+            }
+        }
+        fetch = next;
+    }
+    Ok((found, absent_everywhere.into_iter().collect()))
 }
 
 fn upstream_remember(app: &App, sph: &str, obj: Option<StoreObject>) {
@@ -513,9 +575,14 @@ fn upstream_remember(app: &App, sph: &str, obj: Option<StoreObject>) {
     mem.insert(sph.to_string(), (Instant::now(), obj));
 }
 
-/// One curl call fetches the narinfos for `hashes` in parallel. A 404 is
-/// remembered as "not upstream"; a network error is not remembered.
-async fn upstream_fetch(app: &App, hashes: &[String]) -> Result<Vec<(String, StoreObject)>> {
+/// One curl call fetches the narinfos for `hashes` from `upstream` in
+/// parallel. Returns the found objects, and the hashes that the cache does not
+/// have (404). A hash with a network error is in neither list.
+async fn upstream_fetch(
+    app: &App,
+    upstream: &Upstream,
+    hashes: &[String],
+) -> Result<(Vec<(String, StoreObject)>, Vec<String>)> {
     let seq = app.fetch_seq.fetch_add(1, Ordering::Relaxed);
     let dir = app.tmp_dir.join(format!("narinfo-{seq}"));
     tokio::fs::create_dir_all(&dir).await?;
@@ -525,7 +592,7 @@ async fn upstream_fetch(app: &App, hashes: &[String]) -> Result<Vec<(String, Sto
         .args(["--max-time", "30", "--write-out", "%{http_code} %{filename_effective}\n"]);
     for h in hashes {
         cmd.arg("-o").arg(dir.join(format!("{h}.narinfo")));
-        cmd.arg(format!("{}/{h}.narinfo", app.upstream_url));
+        cmd.arg(format!("{}/{h}.narinfo", upstream.url));
     }
     // --fail makes curl exit non-zero when any URL is a 404, so the exit
     // status says nothing. The per-transfer lines say which one.
@@ -536,6 +603,7 @@ async fn upstream_fetch(app: &App, hashes: &[String]) -> Result<Vec<(String, Sto
         .await
         .context("spawn curl for upstream narinfo")?;
     let mut got = Vec::new();
+    let mut absent = Vec::new();
     let mut errors = 0usize;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let Some((code, file)) = line.split_once(' ') else { continue };
@@ -549,9 +617,9 @@ async fn upstream_fetch(app: &App, hashes: &[String]) -> Result<Vec<(String, Sto
         match code {
             "200" => {
                 let text = tokio::fs::read_to_string(file).await.unwrap_or_default();
-                match parse_narinfo(&text, h) {
+                match parse_narinfo(&text, h, upstream) {
                     Some(obj) => {
-                        let keep = app.upstream_dir.join(format!("{h}.narinfo"));
+                        let keep = upstream.dir.join(format!("{h}.narinfo"));
                         if tokio::fs::rename(file, &keep).await.is_err() {
                             let _ = tokio::fs::write(&keep, &text).await;
                         }
@@ -561,15 +629,19 @@ async fn upstream_fetch(app: &App, hashes: &[String]) -> Result<Vec<(String, Sto
                     None => errors += 1,
                 }
             }
-            "404" | "403" => upstream_remember(app, h, None),
+            "404" | "403" => absent.push(h.to_string()),
             _ => errors += 1,
         }
     }
     let _ = tokio::fs::remove_dir_all(&dir).await;
     if errors > 0 {
-        log(&format!("upstream narinfo: {errors} of {} lookups failed", hashes.len()));
+        log(&format!(
+            "narinfo from {}: {errors} of {} lookups failed",
+            upstream.url,
+            hashes.len()
+        ));
     }
-    Ok(got)
+    Ok((got, absent))
 }
 
 /// Objects for `hashes`: attic first (in the configured cache order), then
@@ -615,6 +687,14 @@ fn jaccard(a: &HashSet<i64>, b: &HashSet<i64>) -> f64 {
     if union == 0.0 { 0.0 } else { inter / union }
 }
 
+/// A path can be the target of a session: it is in attic or in a pack cache.
+fn session_target(obj: &StoreObject) -> bool {
+    match obj.origin {
+        Origin::Attic { .. } => true,
+        Origin::Upstream { targets, .. } => targets,
+    }
+}
+
 /// Full runtime closure of a toplevel as full store paths. See
 /// closure_sized.
 async fn closure(app: &App, toplevel_sph: &str) -> Result<Vec<String>> {
@@ -623,11 +703,12 @@ async fn closure(app: &App, toplevel_sph: &str) -> Result<Vec<String>> {
 
 /// Full runtime closure of a toplevel, walked via `references`, one level
 /// at a time so the upstream lookups of a level go out in one batch. The
-/// toplevel itself must be in attic. Returns (full store path, NAR size);
-/// paths that neither attic nor upstream has (GC holes) are skipped.
+/// toplevel itself must be in attic or in a pack cache. Returns (full store
+/// path, NAR size); paths that no cache has (GC holes) are skipped.
 async fn closure_sized(app: &App, toplevel_sph: &str) -> Result<Vec<(String, u64)>> {
-    if attic_object(app, toplevel_sph)?.is_none() {
-        return Ok(Vec::new());
+    match find_object(app, toplevel_sph).await? {
+        Some(obj) if session_target(&obj) => {}
+        _ => return Ok(Vec::new()),
     }
     let mut seen: HashSet<String> = HashSet::from([toplevel_sph.to_string()]);
     let mut order: Vec<(String, u64)> = Vec::new();
@@ -721,8 +802,8 @@ async fn get_nar(app: &App, obj: &StoreObject) -> Result<(PathBuf, u64)> {
     let tmp = app.tmp_dir.join(format!("fetch-{seq}-{sph}.nar"));
     let fetched = match &obj.origin {
         Origin::Attic { cache, .. } => fetch_nar(app, cache, &sph, &tmp).await,
-        Origin::Upstream { url, compression } => {
-            fetch_upstream_nar(app, url, compression, &tmp).await
+        Origin::Upstream { url, compression, .. } => {
+            fetch_upstream_nar(url, compression, &tmp).await
         }
     };
     let size = match fetched {
@@ -741,9 +822,9 @@ async fn get_nar(app: &App, obj: &StoreObject) -> Result<(PathBuf, u64)> {
     Ok((cached, size))
 }
 
-/// Fetch one NAR from the upstream cache into `dest`, decompressed.
-async fn fetch_upstream_nar(app: &App, url: &str, compression: &str, dest: &Path) -> Result<u64> {
-    let nar_url = format!("{}/{url}", app.upstream_url);
+/// Fetch one NAR from an upstream cache into `dest`, decompressed. `url` is
+/// the full NAR URL.
+async fn fetch_upstream_nar(url: &str, compression: &str, dest: &Path) -> Result<u64> {
     let decompress = match compression {
         "none" => "cat",
         "xz" => "xz -dc",
@@ -751,14 +832,15 @@ async fn fetch_upstream_nar(app: &App, url: &str, compression: &str, dest: &Path
         "bzip2" => "bzip2 -dc",
         other => bail!("unsupported upstream NAR compression {other}"),
     };
-    // The URL comes from a parsed narinfo (no quotes, no "..", no scheme);
-    // pass it and the destination as arguments, not inside the script.
+    // The URL is a configured cache URL and a path from a parsed narinfo (no
+    // "..", no scheme). Pass it and the destination as arguments, not inside
+    // the script.
     run(Command::new("bash")
         .args([
             "-c",
             &format!("set -o pipefail; curl -fsSL --max-time 1800 \"$1\" | {decompress} > \"$2\""),
             "fetch",
-            &nar_url,
+            url,
         ])
         .arg(dest)
         .stdin(Stdio::null()))
@@ -1873,6 +1955,35 @@ async fn get_health() -> &'static str {
 
 // ---------------------------------------------------------------- main
 
+/// The upstream cache (`upstream`, one URL or empty) and then the pack caches
+/// (`packs`, URLs separated by spaces). The upstream cache keeps the narinfo
+/// folder of earlier versions; each pack cache has a folder named from its
+/// URL.
+fn upstreams_from(upstream: &str, packs: &str, state_dir: &Path) -> Vec<Upstream> {
+    let mut list = Vec::new();
+    let upstream = upstream.trim().trim_end_matches('/');
+    if !upstream.is_empty() {
+        list.push(Upstream {
+            url: upstream.to_string(),
+            dir: state_dir.join("upstream-narinfo"),
+            targets: false,
+        });
+    }
+    for url in packs.split_whitespace() {
+        let url = url.trim_end_matches('/');
+        let name: String = url
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+            .collect();
+        list.push(Upstream {
+            url: url.to_string(),
+            dir: state_dir.join("pack-narinfo").join(name),
+            targets: true,
+        });
+    }
+    list
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     let listen = std::env::var("DIFFER_LISTEN").unwrap_or_else(|_| "127.0.0.1:8090".into());
@@ -1895,10 +2006,11 @@ async fn main() -> Result<()> {
         .split_whitespace()
         .map(String::from)
         .collect();
-    let upstream_url = std::env::var("DIFFER_UPSTREAM_URL")
-        .unwrap_or_else(|_| "https://cache.nixos.org".into())
-        .trim_end_matches('/')
-        .to_string();
+    let upstreams = upstreams_from(
+        &std::env::var("DIFFER_UPSTREAM_URL").unwrap_or_else(|_| "https://cache.nixos.org".into()),
+        &std::env::var("DIFFER_PACK_CACHES").unwrap_or_default(),
+        &state_dir,
+    );
     let nar_cache_max: u64 = std::env::var("DIFFER_NAR_CACHE_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -1913,8 +2025,7 @@ async fn main() -> Result<()> {
         attic_url,
         attic_db,
         caches,
-        upstream_url,
-        upstream_dir: state_dir.join("upstream-narinfo"),
+        upstreams,
         upstream_mem: Mutex::new(HashMap::new()),
         fetch_seq: AtomicU64::new(0),
         db: Mutex::new(None),
@@ -1934,8 +2045,11 @@ async fn main() -> Result<()> {
         closures: Mutex::new(HashMap::new()),
         rate_limited: AtomicU64::new(0),
     });
-    for d in [&app.blob_dir, &app.meta_dir, &app.tmp_dir, &app.nar_cache_dir, &app.upstream_dir] {
+    for d in [&app.blob_dir, &app.meta_dir, &app.tmp_dir, &app.nar_cache_dir] {
         std::fs::create_dir_all(d)?;
+    }
+    for upstream in &app.upstreams {
+        std::fs::create_dir_all(&upstream.dir)?;
     }
     // Stale workdirs from a previous crash.
     if let Ok(rd) = std::fs::read_dir(&app.tmp_dir) {
@@ -1952,7 +2066,11 @@ async fn main() -> Result<()> {
         "v0.4 listening on {listen}, {workers} workers, state {}, attic {}, upstream {}, {refines} refines queued",
         state_dir.display(),
         app.attic_db.display(),
-        if app.upstream_url.is_empty() { "off" } else { &app.upstream_url },
+        if app.upstreams.is_empty() {
+            "off".to_string()
+        } else {
+            app.upstreams.iter().map(|u| u.url.as_str()).collect::<Vec<_>>().join(" ")
+        },
     ));
 
     let router = Router::new()
@@ -2015,25 +2133,71 @@ mod tests {
         )
     }
 
+    fn upstream(url: &str, targets: bool) -> Upstream {
+        Upstream { url: url.into(), dir: PathBuf::from("/nonexistent"), targets }
+    }
+
     #[test]
     fn parse_narinfo_reads_upstream_fields() {
-        let obj = parse_narinfo(&narinfo(H, "nar/0abc.nar.xz"), H).unwrap();
+        let nixos = upstream("https://cache.nixos.org", false);
+        let obj = parse_narinfo(&narinfo(H, "nar/0abc.nar.xz"), H, &nixos).unwrap();
         assert_eq!(obj.store_path, format!("/nix/store/{H}-glibc-2.42-84"));
         assert_eq!(obj.nar_size, 31457280);
         assert_eq!(obj.references.len(), 2);
         assert_eq!(obj.deriver.as_deref(), Some("5b0v0000abcd0000abcd0000abcd0000-glibc-2.42-84.drv"));
         assert_eq!(
             obj.origin,
-            Origin::Upstream { url: "nar/0abc.nar.xz".into(), compression: "xz".into() }
+            Origin::Upstream {
+                url: "https://cache.nixos.org/nar/0abc.nar.xz".into(),
+                compression: "xz".into(),
+                targets: false,
+            }
         );
+        assert!(!session_target(&obj));
+    }
+
+    #[test]
+    fn a_pack_cache_path_can_be_a_session_target() {
+        let packs = upstream("https://packs.example.org", true);
+        let obj = parse_narinfo(&narinfo(H, "nar/0abc.nar.zst"), H, &packs).unwrap();
+        assert!(session_target(&obj));
+        let attic = StoreObject {
+            store_path: obj.store_path.clone(),
+            references: Vec::new(),
+            deriver: None,
+            nar_size: 1,
+            origin: Origin::Attic { cache: "pifinder".into(), nar_id: 1 },
+        };
+        assert!(session_target(&attic));
+    }
+
+    #[test]
+    fn upstreams_from_puts_the_upstream_cache_first() {
+        let state = Path::new("/var/lib/pifinder-differ");
+        let list = upstreams_from(
+            "https://cache.nixos.org/",
+            "https://a.example.org/ https://b.example.org/packs",
+            state,
+        );
+        let urls: Vec<&str> = list.iter().map(|u| u.url.as_str()).collect();
+        assert_eq!(
+            urls,
+            ["https://cache.nixos.org", "https://a.example.org", "https://b.example.org/packs"]
+        );
+        assert_eq!(list[0].dir, state.join("upstream-narinfo"));
+        assert!(!list[0].targets);
+        assert_eq!(list[2].dir, state.join("pack-narinfo/https___b_example_org_packs"));
+        assert!(list[1].targets && list[2].targets);
+        assert!(upstreams_from("", "", state).is_empty());
     }
 
     #[test]
     fn parse_narinfo_rejects_other_path_or_bad_url() {
         let other = "abcd0000abcd0000abcd0000abcd0000";
-        assert!(parse_narinfo(&narinfo(H, "nar/0abc.nar.xz"), other).is_none());
+        let nixos = upstream("https://cache.nixos.org", false);
+        assert!(parse_narinfo(&narinfo(H, "nar/0abc.nar.xz"), other, &nixos).is_none());
         for url in ["../x.nar", "/nar/x.nar", "https://evil/x.nar", ""] {
-            assert!(parse_narinfo(&narinfo(H, url), H).is_none(), "{url}");
+            assert!(parse_narinfo(&narinfo(H, url), H, &nixos).is_none(), "{url}");
         }
     }
 
@@ -2077,5 +2241,64 @@ mod tests {
         ] {
             assert!(!blob_name_ok(&bad), "{bad}");
         }
+    }
+
+    #[tokio::test]
+    async fn fetch_across_upstreams_falls_through_transient_errors() {
+        let upstreams = [
+            upstream("https://cache.nixos.org", false),
+            upstream("https://packs.example.org", true),
+        ];
+        // h_first: 200 on cache 0 (cache 1 should not be queried)
+        // h_err_then_hit: 5xx on cache 0, 200 on cache 1 (must still reach cache 1)
+        // h_err_then_404: 5xx on cache 0, 404 on cache 1 (must not negatively cache)
+        // h_404_then_err: 404 on cache 0, 5xx on cache 1 (must not negatively cache)
+        // h_404_everywhere: 404 on both caches (must negatively cache)
+        let h_first = "00000000000000000000000000000001".to_string();
+        let h_err_then_hit = "00000000000000000000000000000002".to_string();
+        let h_err_then_404 = "00000000000000000000000000000003".to_string();
+        let h_404_then_err = "00000000000000000000000000000004".to_string();
+        let h_404_everywhere = "00000000000000000000000000000005".to_string();
+        let all = vec![
+            h_first.clone(),
+            h_err_then_hit.clone(),
+            h_err_then_404.clone(),
+            h_404_then_err.clone(),
+            h_404_everywhere.clone(),
+        ];
+
+        let mut queried: Vec<(String, Vec<String>)> = Vec::new();
+        let (found, absent) = fetch_across_upstreams(&upstreams, all, |u, batch| {
+            queried.push((u.url.clone(), batch.clone()));
+            let mut got = Vec::new();
+            let mut not_there = Vec::new();
+            for h in &batch {
+                if !u.targets {
+                    if h == &h_first {
+                        got.push((h.clone(), parse_narinfo(&narinfo(h, "nar/a.nar.xz"), h, u).unwrap()));
+                    } else if h == &h_404_then_err || h == &h_404_everywhere {
+                        not_there.push(h.clone());
+                    }
+                    // h_err_then_hit and h_err_then_404 simulate 5xx/timeout (in neither list).
+                } else if h == &h_err_then_hit {
+                    got.push((h.clone(), parse_narinfo(&narinfo(h, "nar/b.nar.zst"), h, u).unwrap()));
+                } else if h == &h_err_then_404 || h == &h_404_everywhere {
+                    not_there.push(h.clone());
+                }
+                // h_404_then_err simulates 5xx/timeout on cache 1.
+            }
+            async move { Ok((got, not_there)) }
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(queried.len(), 2);
+        assert!(!queried[1].1.contains(&h_first));
+        assert!(queried[1].1.contains(&h_err_then_hit));
+        assert!(found.contains_key(&h_first));
+        assert!(found.contains_key(&h_err_then_hit));
+        assert!(session_target(&found[&h_err_then_hit]));
+        assert_eq!(found.len(), 2);
+        assert_eq!(absent, vec![h_404_everywhere]);
     }
 }

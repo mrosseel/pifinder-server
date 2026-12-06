@@ -29,6 +29,8 @@
     domain = "deltas.example.org";
     # The manifests this server makes patches for in advance.
     warm.manifests = [ "example/PiFinder/nixos-manifest/update-manifest.json" ];
+    # The plain binary cache of the data packs.
+    packCacheUrls = [ "https://example-pifinder-packs.s3.eu-west-1.amazonaws.com" ];
     # Only if the host runs services.prometheus and services.grafana:
     monitoring.prometheus = true;
     monitoring.grafanaDashboard = true;

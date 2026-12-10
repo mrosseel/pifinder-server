@@ -66,8 +66,7 @@ use tokio::process::Command;
 
 const ALGO: &str = "zstd-patch-from-nar-v2";
 const MIN_WINDOW_LOG: u32 = 27; // 128 MiB floor; raised per pair when NARs are bigger
-const DEVICE_MAX_WINDOW_LOG: u32 = 28; // 256 MiB — matches PiFinder device MAX_WINDOW_LOG
-const MAX_WINDOW_LOG: u32 = 30; // 1 GiB — refuse pairs even a large host could never decode
+const MAX_WINDOW_LOG: u32 = 28; // 256 MiB — matches PiFinder device MAX_WINDOW_LOG; skip larger pairs
 // First pass. On a 134 MiB python NAR: level 3 takes 0.4 s for a 41.6 MB
 // patch, level 19 takes 40 s for 39.0 MB. The refine pass makes up the rest.
 const FAST_LEVEL: u32 = 3;
@@ -75,7 +74,9 @@ const FINAL_LEVEL_SMALL: u32 = 19; // targets below the split
 const FINAL_LEVEL_LARGE: u32 = 12; // large targets: 19 costs minutes for ~% gain
 const LARGE_TARGET_BYTES: u64 = 20 * 1024 * 1024;
 const KEEP_RATIO: f64 = 0.40; // fallback vs uncompressed NAR when FileSize is unknown
-const KEEP_RATIO_FILE: f64 = 0.85; // vs compressed FileSize: keep when saving >= 15% of download bytes
+// vs compressed FileSize: patching writes ~3x shard size to the SD card
+// (dump base + write new NAR + store import), so require >= 35% download savings.
+const KEEP_RATIO_FILE: f64 = 0.65;
 // Best-candidate chunk overlap below this: the pair is effectively a full
 // download (e.g. a migrating device with no shared history). Decide that from
 // the DB alone — never fetch NARs for it, so hopeless pairs cannot evict the
@@ -320,20 +321,14 @@ fn pair_key(base_hash: &str, target_hash: &str) -> String {
     format!("{base_hash}_{target_hash}")
 }
 
-/// Smallest window log (>= floor) with headroom for both base and target.
-/// Targets `base + target` so insertions near the start of a shard do not
-/// push back-references past the window, while staying within the device's
-/// 256 MiB budget (`DEVICE_MAX_WINDOW_LOG`) whenever `max(base, target)` fits.
+/// Smallest window log (>= floor) with headroom for both base and target,
+/// capped at `MAX_WINDOW_LOG` (256 MiB, matching the PiFinder device budget).
+/// Pairs whose `max(base, target) > 2^MAX_WINDOW_LOG` are rejected by the
+/// caller so the server never builds patches that no device can decode.
 fn window_log_for(base: u64, target: u64) -> u32 {
-    let larger = base.max(target);
     let sum = base.saturating_add(target);
-    let cap = if larger <= (1u64 << DEVICE_MAX_WINDOW_LOG) {
-        DEVICE_MAX_WINDOW_LOG
-    } else {
-        MAX_WINDOW_LOG
-    };
     let mut w = MIN_WINDOW_LOG;
-    while w < cap && (1u64 << w) < sum {
+    while w < MAX_WINDOW_LOG && (1u64 << w) < sum {
         w += 1;
     }
     w
@@ -2261,14 +2256,14 @@ mod tests {
     fn patch_rejected_compares_against_compressed_file_size() {
         let mb = 1024 * 1024;
         // Incompressible 105 MiB JPEG shard (FileSize ~ 104 MiB): a 50 MiB
-        // patch saves 54 MiB and must be kept (old NarSize*0.40 rejected it).
+        // patch saves 54 MiB (> 35%) and must be kept (old NarSize*0.40 rejected it).
         assert!(!patch_rejected(50 * mb, 105 * mb, Some(104 * mb)));
-        // A 95 MiB patch saves < 15% and is rejected.
-        assert!(patch_rejected(95 * mb, 105 * mb, Some(104 * mb)));
+        // An 80 MiB patch saves only ~23% (not worth 3x SD writes) and is rejected.
+        assert!(patch_rejected(80 * mb, 105 * mb, Some(104 * mb)));
 
-        // Compressible 100 MiB Gaia shard (FileSize = 25 MiB): a 35 MiB patch
-        // is larger than the full S3 download and must be rejected (old
-        // NarSize*0.40 accepted it!).
+        // Highly compressible 100 MiB shard (e.g. text/SQLite, FileSize = 25 MiB):
+        // a 35 MiB patch is larger than the full download and must be rejected
+        // (old NarSize*0.40 accepted it).
         assert!(patch_rejected(35 * mb, 100 * mb, Some(25 * mb)));
         // A 10 MiB patch saves 15 MiB (60% savings) and is kept.
         assert!(!patch_rejected(10 * mb, 100 * mb, Some(25 * mb)));
@@ -2287,8 +2282,10 @@ mod tests {
         assert_eq!(window_log_for(105 * mb, 105 * mb), 28);
         // 200 MiB shards still fit inside device cap (never jump to 2^29).
         assert_eq!(window_log_for(200 * mb, 200 * mb), 28);
-        // Single path larger than 256 MiB still scales up to MAX_WINDOW_LOG.
-        assert_eq!(window_log_for(300 * mb, 300 * mb), 30);
+        // Paths > 256 MiB stay capped at 2^28 so compute_inner skips them
+        // instead of computing patches no PiFinder can decode.
+        assert_eq!(window_log_for(300 * mb, 300 * mb), 28);
+        assert!((1u64 << window_log_for(300 * mb, 300 * mb)) < 300 * mb);
     }
 
     #[test]

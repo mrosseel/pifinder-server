@@ -66,14 +66,17 @@ use tokio::process::Command;
 
 const ALGO: &str = "zstd-patch-from-nar-v2";
 const MIN_WINDOW_LOG: u32 = 27; // 128 MiB floor; raised per pair when NARs are bigger
-const MAX_WINDOW_LOG: u32 = 30; // 1 GiB — refuse pairs the device could never decode
+const MAX_WINDOW_LOG: u32 = 28; // 256 MiB — matches PiFinder device MAX_WINDOW_LOG; skip larger pairs
 // First pass. On a 134 MiB python NAR: level 3 takes 0.4 s for a 41.6 MB
 // patch, level 19 takes 40 s for 39.0 MB. The refine pass makes up the rest.
 const FAST_LEVEL: u32 = 3;
 const FINAL_LEVEL_SMALL: u32 = 19; // targets below the split
 const FINAL_LEVEL_LARGE: u32 = 12; // large targets: 19 costs minutes for ~% gain
 const LARGE_TARGET_BYTES: u64 = 20 * 1024 * 1024;
-const KEEP_RATIO: f64 = 0.40; // patch bigger than 40% of the NAR: not worth it
+const KEEP_RATIO: f64 = 0.40; // fallback vs uncompressed NAR when FileSize is unknown
+// vs compressed FileSize: patching writes ~3x shard size to the SD card
+// (dump base + write new NAR + store import), so require >= 35% download savings.
+const KEEP_RATIO_FILE: f64 = 0.65;
 // Best-candidate chunk overlap below this: the pair is effectively a full
 // download (e.g. a migrating device with no shared history). Decide that from
 // the DB alone — never fetch NARs for it, so hopeless pairs cannot evict the
@@ -262,6 +265,7 @@ struct StoreObject {
     references: Vec<String>, // basenames ("<hash>-<name>")
     deriver: Option<String>,
     nar_size: u64,
+    file_size: Option<u64>,
     origin: Origin,
 }
 
@@ -317,14 +321,38 @@ fn pair_key(base_hash: &str, target_hash: &str) -> String {
     format!("{base_hash}_{target_hash}")
 }
 
-/// Smallest window log (>= floor) whose window covers both NARs.
+/// Smallest window log (>= floor) with headroom for both base and target,
+/// capped at `MAX_WINDOW_LOG` (256 MiB, matching the PiFinder device budget).
+/// Pairs whose `max(base, target) > 2^MAX_WINDOW_LOG` are rejected by the
+/// caller so the server never builds patches that no device can decode.
 fn window_log_for(base: u64, target: u64) -> u32 {
-    let need = base.max(target);
+    let sum = base.saturating_add(target);
     let mut w = MIN_WINDOW_LOG;
-    while w < MAX_WINDOW_LOG && (1u64 << w) < need {
+    while w < MAX_WINDOW_LOG && (1u64 << w) < sum {
         w += 1;
     }
     w
+}
+
+/// True when the patch is too large to be worth sending instead of a full
+/// download. Compares against the compressed `FileSize` when known (all S3
+/// packs and upstream caches), falling back to uncompressed `NarSize`.
+fn patch_rejected(patch_size: u64, nar_size: u64, file_size: Option<u64>) -> bool {
+    match file_size.filter(|&s| s > 0) {
+        Some(fs) => (patch_size as f64) > (fs as f64) * KEEP_RATIO_FILE,
+        None => (patch_size as f64) > (nar_size as f64) * KEEP_RATIO,
+    }
+}
+
+/// Choose warm-run base candidates for `name`: exact store-path name first
+/// (so data-pack shards like `catalog-images-4-1` only pair with themselves),
+/// falling back to stem matching for versioned OS packages.
+fn warm_candidates<'a>(
+    name: &str,
+    by_name: &'a HashMap<String, Vec<String>>,
+    by_stem: &'a HashMap<String, Vec<String>>,
+) -> Option<&'a Vec<String>> {
+    by_name.get(name).or_else(|| by_stem.get(&stem(name)))
 }
 
 async fn run(cmd: &mut Command) -> Result<std::process::Output> {
@@ -425,6 +453,7 @@ fn attic_object(app: &App, sph: &str) -> Result<Option<StoreObject>> {
                         references,
                         deriver,
                         nar_size: nar_size.max(0) as u64,
+                        file_size: None,
                         origin: Origin::Attic { cache, nar_id },
                     },
                 ));
@@ -454,6 +483,7 @@ fn parse_narinfo(text: &str, sph: &str, upstream: &Upstream) -> Option<StoreObje
         return None;
     }
     let nar_size = field("NarSize")?.parse::<u64>().ok()?;
+    let file_size = field("FileSize").and_then(|v| v.parse::<u64>().ok());
     let references = field("References")
         .map(|v| v.split_whitespace().map(String::from).collect())
         .unwrap_or_default();
@@ -463,6 +493,7 @@ fn parse_narinfo(text: &str, sph: &str, upstream: &Upstream) -> Option<StoreObje
         references,
         deriver,
         nar_size,
+        file_size,
         origin: Origin::Upstream {
             url: format!("{}/{url}", upstream.url),
             compression: field("Compression").unwrap_or_else(|| "none".into()),
@@ -1038,7 +1069,7 @@ async fn compute_inner(app: &App, job: &Job, t_hash: &str, work: &Path) -> Resul
     let nar_sha256 = sha256_file(&target_nar).await?;
 
     let key = pair_key(&b_hash, t_hash);
-    let rejected = (patch_size as f64) > (target_size as f64) * KEEP_RATIO;
+    let rejected = patch_rejected(patch_size, target_size, target_obj.file_size);
     if rejected {
         let _ = tokio::fs::remove_file(&patch_tmp).await;
     } else {
@@ -1786,9 +1817,11 @@ async fn warm_run(
     }
     let base_set: HashSet<&String> = base_closure.iter().collect();
 
+    let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
     let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
     for p in &base_closure {
         if let Some((_, name)) = split_store_path(p) {
+            by_name.entry(name.clone()).or_default().push(p.clone());
             by_stem.entry(stem(&name)).or_default().push(p.clone());
         }
     }
@@ -1799,7 +1832,7 @@ async fn warm_run(
             continue; // device already holds it — nix downloads nothing
         }
         let Some((_, name)) = split_store_path(target) else { continue };
-        let Some(cands) = by_stem.get(&stem(&name)) else {
+        let Some(cands) = warm_candidates(&name, &by_name, &by_stem) else {
             unpaired += 1;
             continue;
         };
@@ -2143,6 +2176,7 @@ mod tests {
         let obj = parse_narinfo(&narinfo(H, "nar/0abc.nar.xz"), H, &nixos).unwrap();
         assert_eq!(obj.store_path, format!("/nix/store/{H}-glibc-2.42-84"));
         assert_eq!(obj.nar_size, 31457280);
+        assert_eq!(obj.file_size, Some(100));
         assert_eq!(obj.references.len(), 2);
         assert_eq!(obj.deriver.as_deref(), Some("5b0v0000abcd0000abcd0000abcd0000-glibc-2.42-84.drv"));
         assert_eq!(
@@ -2166,6 +2200,7 @@ mod tests {
             references: Vec::new(),
             deriver: None,
             nar_size: 1,
+            file_size: None,
             origin: Origin::Attic { cache: "pifinder".into(), nar_id: 1 },
         };
         assert!(session_target(&attic));
@@ -2215,6 +2250,66 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0][0], format!("/nix/store/{H}-glibc-2.42-84"));
         assert_eq!(listed[0][1], 31457280u64);
+    }
+
+    #[test]
+    fn patch_rejected_compares_against_compressed_file_size() {
+        let mb = 1024 * 1024;
+        // Incompressible 105 MiB JPEG shard (FileSize ~ 104 MiB): a 50 MiB
+        // patch saves 54 MiB (> 35%) and must be kept (old NarSize*0.40 rejected it).
+        assert!(!patch_rejected(50 * mb, 105 * mb, Some(104 * mb)));
+        // An 80 MiB patch saves only ~23% (not worth 3x SD writes) and is rejected.
+        assert!(patch_rejected(80 * mb, 105 * mb, Some(104 * mb)));
+
+        // Highly compressible 100 MiB shard (e.g. text/SQLite, FileSize = 25 MiB):
+        // a 35 MiB patch is larger than the full download and must be rejected
+        // (old NarSize*0.40 accepted it).
+        assert!(patch_rejected(35 * mb, 100 * mb, Some(25 * mb)));
+        // A 10 MiB patch saves 15 MiB (60% savings) and is kept.
+        assert!(!patch_rejected(10 * mb, 100 * mb, Some(25 * mb)));
+
+        // Unknown FileSize falls back to KEEP_RATIO against NarSize.
+        assert!(!patch_rejected(35 * mb, 100 * mb, None));
+        assert!(patch_rejected(45 * mb, 100 * mb, None));
+    }
+
+    #[test]
+    fn window_log_for_adds_headroom_within_device_budget() {
+        let mb = 1024 * 1024;
+        // Small paths stay at the 128 MiB floor.
+        assert_eq!(window_log_for(10 * mb, 10 * mb), 27);
+        // 105 MiB shards need 210 MiB combined -> 2^28 (256 MiB, within device cap).
+        assert_eq!(window_log_for(105 * mb, 105 * mb), 28);
+        // 200 MiB shards still fit inside device cap (never jump to 2^29).
+        assert_eq!(window_log_for(200 * mb, 200 * mb), 28);
+        // Paths > 256 MiB stay capped at 2^28 so compute_inner skips them
+        // instead of computing patches no PiFinder can decode.
+        assert_eq!(window_log_for(300 * mb, 300 * mb), 28);
+        assert!((1u64 << window_log_for(300 * mb, 300 * mb)) < 300 * mb);
+    }
+
+    #[test]
+    fn warm_candidates_prefers_exact_name_over_stem() {
+        let shard_0 = format!("/nix/store/{H}-catalog-images-0-0");
+        let shard_4 = format!("/nix/store/{H}-catalog-images-4-1");
+        let glibc_old = format!("/nix/store/{H}-glibc-2.41-50");
+        let mut by_name: HashMap<String, Vec<String>> = HashMap::new();
+        let mut by_stem: HashMap<String, Vec<String>> = HashMap::new();
+        for p in [&shard_0, &shard_4, &glibc_old] {
+            let (_, name) = split_store_path(p).unwrap();
+            by_name.entry(name.clone()).or_default().push(p.clone());
+            by_stem.entry(stem(&name)).or_default().push(p.clone());
+        }
+        // Data pack shard matches ONLY its own shard name, not all 40 shards.
+        assert_eq!(
+            warm_candidates("catalog-images-4-1", &by_name, &by_stem),
+            Some(&vec![shard_4])
+        );
+        // Versioned OS package falls back to stem match.
+        assert_eq!(
+            warm_candidates("glibc-2.42-84", &by_name, &by_stem),
+            Some(&vec![glibc_old])
+        );
     }
 
     #[test]

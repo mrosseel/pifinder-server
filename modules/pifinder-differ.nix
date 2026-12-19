@@ -10,6 +10,7 @@
 #   GET  /pairs   every computed pair with sizes/ratios (observability)
 #   GET  /status  queues, counters, warm-run progress
 #   GET  /blobs/* the patch blobs
+#   POST /update-result  device reports how an upgrade ended → 204/400
 #
 # v0.2+ works from the cache itself, not from a nix store: closures,
 # references and chunk lists come from atticd's SQLite DB (read-only),
@@ -19,7 +20,8 @@
 # per-path instead of failing whole closures.
 #
 # Listens on loopback. With caddy.enable the module writes the Caddy vhost,
-# which exposes only /update-start, /delta, /deltas, /blobs/* and /health.
+# which exposes only /update-start, /update-result, /delta, /deltas, /blobs/*
+# and /health.
 # docs/caddy.md shows the same vhost for a host with its own proxy.
 #
 # The server hosts other apps. All compute is idle-priority and one core is
@@ -307,7 +309,7 @@ in
       # Only the device-facing routes are public. /warm, /status, /pairs and
       # /metrics stay on loopback (curl on the host).
       virtualHosts.${cfg.domain}.extraConfig = ''
-        @public path /delta /deltas /update-start /blobs/* /health
+        @public path /delta /deltas /update-start /update-result /blobs/* /health
 
         # handle blocks, not a bare `respond`: respond sorts BEFORE
         # reverse_proxy in Caddy's directive order and would 403 everything.

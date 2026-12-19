@@ -26,6 +26,8 @@
 //                  a warm run for exactly that step, in the demand lane.
 //                  The reply lists the target closure with NAR sizes, so a
 //                  device finds its missing paths without a nix dry run
+//   POST /update-result — a device reports how an upgrade ended. The differ
+//                  counts the result and writes one log line
 //   POST /delta  — a device names a target and the bases it holds (demand)
 //   POST /deltas — the same for many targets in one request; the answer is a
 //                  stream of JSON lines, one per target as soon as its patch
@@ -53,7 +55,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{Path as AxPath, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -107,6 +110,11 @@ const STREAM_MAX: Duration = Duration::from_secs(90);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 // A device's base_toplevel starts one warm run per step, not one per session.
 const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
+// POST /update-result: the results a device can report, the largest version
+// label, and the largest body. A valid body is less than 200 bytes.
+const UPDATE_RESULTS: [&str; 4] = ["ok", "failed", "no-space", "rolled-back"];
+const MAX_VERSION_LABEL: usize = 64;
+const MAX_UPDATE_RESULT_BODY: usize = 512;
 
 // Rate limiting is budgeted PER UPDATE, not per IP: a device opens a session
 // naming its target toplevel, and the session's request budget is derived
@@ -115,7 +123,7 @@ const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
 // useless to inflate (targets must exist in the attic DB or a pack cache).
 //
 // The only per-IP bucket left guards the cheap unauthenticated routes
-// (/update-start minting and /health). Loopback traffic (no X-Forwarded-For,
+// (/update-start minting, /update-result and /health). Loopback traffic (no X-Forwarded-For,
 // i.e. not via Caddy) bypasses limiting entirely — that is the ops surface.
 const RL_IP_BURST: f64 = 100.0;
 const RL_IP_REFILL_PER_SEC: f64 = 1.0;
@@ -1381,7 +1389,7 @@ async fn rate_limit_mw(
     };
     let path = req.uri().path();
     let allowed = match path {
-        "/health" => ip_allow(&app, &ip, 1.0),
+        "/health" | "/update-result" => ip_allow(&app, &ip, 1.0),
         "/update-start" => ip_allow(&app, &ip, RL_MINT_COST),
         // Everything else public is budgeted per update session.
         _ => req
@@ -1468,6 +1476,56 @@ fn update_start_body(token: &str, budget: i64, closure: &[(String, u64)]) -> ser
         "expires_in": SESSION_TTL.as_secs(),
         "closure": closure,
     })
+}
+
+#[derive(Deserialize)]
+struct UpdateResultReq {
+    from: String,
+    to: String,
+    result: String,
+}
+
+/// A version label: 1 to MAX_VERSION_LABEL characters from A-Z a-z 0-9 . _ + -
+fn version_label_ok(v: &str) -> bool {
+    (1..=MAX_VERSION_LABEL).contains(&v.len())
+        && v.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
+}
+
+/// Parse and check an /update-result body. None = not a valid report.
+/// A valid report holds only safe characters, so it can go into a log line.
+fn parse_update_result(body: &[u8]) -> Option<UpdateResultReq> {
+    // Serde also reads a struct from a JSON array. Only an object is valid.
+    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
+    if !value.is_object() {
+        return None;
+    }
+    let req: UpdateResultReq = serde_json::from_value(value).ok()?;
+    let ok = version_label_ok(&req.from)
+        && version_label_ok(&req.to)
+        && UPDATE_RESULTS.contains(&req.result.as_str());
+    ok.then_some(req)
+}
+
+/// The counter series for one result. The versions are not labels, because
+/// the client sets them.
+fn update_result_series(result: &str) -> String {
+    format!("pifinder_differ_update_results_total{{result=\"{result}\"}}")
+}
+
+/// The log line for one report. Loki reads the versions from this line.
+fn update_result_log_line(req: &UpdateResultReq) -> String {
+    format!("update-result result={} from={} to={}", req.result, req.from, req.to)
+}
+
+/// A device reports how an upgrade ended. The differ counts the result and
+/// logs it, and keeps nothing else (no IP address, no row).
+async fn post_update_result(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let Some(req) = parse_update_result(&body) else {
+        return (StatusCode::BAD_REQUEST, "bad update result").into_response();
+    };
+    count(&app, &update_result_series(&req.result), 1.0);
+    log(&update_result_log_line(&req));
+    StatusCode::NO_CONTENT.into_response()
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1899,22 +1957,28 @@ fn dir_bytes(dir: &Path) -> (usize, u64) {
         .fold((0, 0), |(n, b), md| (n + 1, b + md.len()))
 }
 
-/// Prometheus text format. Counters from `metrics`, gauges read now.
-async fn get_metrics(State(app): State<Arc<App>>) -> Response {
-    let (nc_files, nc_bytes) = nar_cache_stats(&app);
-    let (blob_files, blob_bytes) = dir_bytes(&app.blob_dir);
+/// The counters in Prometheus text format, sorted by series, with one TYPE
+/// line per metric name.
+fn render_counters(metrics: &HashMap<String, f64>) -> String {
     let mut out = String::new();
-    let mut series: Vec<(String, f64)> =
-        app.metrics.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
-    series.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut typed: HashSet<String> = HashSet::new();
+    let mut series: Vec<(&String, &f64)> = metrics.iter().collect();
+    series.sort_by(|a, b| a.0.cmp(b.0));
+    let mut typed: HashSet<&str> = HashSet::new();
     for (name, value) in series {
-        let base = name.split('{').next().unwrap_or(&name).to_string();
-        if typed.insert(base.clone()) {
+        let base = name.split('{').next().unwrap_or(name);
+        if typed.insert(base) {
             out.push_str(&format!("# TYPE {base} counter\n"));
         }
         out.push_str(&format!("{name} {value}\n"));
     }
+    out
+}
+
+/// Prometheus text format. Counters from `metrics`, gauges read now.
+async fn get_metrics(State(app): State<Arc<App>>) -> Response {
+    let (nc_files, nc_bytes) = nar_cache_stats(&app);
+    let (blob_files, blob_bytes) = dir_bytes(&app.blob_dir);
+    let mut out = render_counters(&app.metrics.lock().unwrap());
     let gauges = [
         ("pifinder_differ_queue_length{lane=\"demand\"}", app.demand.lock().unwrap().len() as f64),
         ("pifinder_differ_queue_length{lane=\"warm\"}", app.warm.lock().unwrap().len() as f64),
@@ -2114,6 +2178,10 @@ async fn main() -> Result<()> {
         .route("/delta", post(post_delta))
         .route("/deltas", post(post_deltas))
         .route("/update-start", post(post_update_start))
+        .route(
+            "/update-result",
+            post(post_update_result).layer(DefaultBodyLimit::max(MAX_UPDATE_RESULT_BODY)),
+        )
         .route("/warm", post(post_warm))
         .route("/blobs/:name", get(get_blob))
         .layer(axum::middleware::from_fn_with_state(app.clone(), rate_limit_mw))
@@ -2250,6 +2318,65 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0][0], format!("/nix/store/{H}-glibc-2.42-84"));
         assert_eq!(listed[0][1], 31457280u64);
+    }
+
+    fn report(from: &str, to: &str, result: &str) -> Vec<u8> {
+        serde_json::json!({"from": from, "to": to, "result": result}).to_string().into_bytes()
+    }
+
+    #[test]
+    fn parse_update_result_accepts_each_result() {
+        for result in ["ok", "failed", "no-space", "rolled-back"] {
+            let req = parse_update_result(&report("v3.1.2", "v3.1.3-beta5", result)).unwrap();
+            assert_eq!(req.result, result);
+            assert_eq!(req.from, "v3.1.2");
+            assert_eq!(req.to, "v3.1.3-beta5");
+        }
+        let long = "a".repeat(64);
+        assert!(parse_update_result(&report(&long, "1.0_rc+git.2", "ok")).is_some());
+    }
+
+    #[test]
+    fn parse_update_result_rejects_bad_reports() {
+        for result in ["", "OK", "success", "ok ", "rolled_back"] {
+            assert!(parse_update_result(&report("v1", "v2", result)).is_none(), "{result:?}");
+        }
+        let long = "a".repeat(65);
+        for bad in ["", long.as_str(), "v3#1", "v3 1", "v3\n1", "v3/1", "v3é"] {
+            assert!(parse_update_result(&report(bad, "v2", "ok")).is_none(), "{bad:?}");
+            assert!(parse_update_result(&report("v1", bad, "ok")).is_none(), "{bad:?}");
+        }
+        for body in [
+            &b"not json"[..],
+            br#"{"from": "v1", "to": "v2"}"#,
+            br#"{"from": "v1", "result": "ok"}"#,
+            br#"{"from": 1, "to": "v2", "result": "ok"}"#,
+            br#"["v1", "v2", "ok"]"#,
+            b"",
+        ] {
+            assert!(parse_update_result(body).is_none(), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn update_result_has_a_result_label_and_a_log_line() {
+        let req = parse_update_result(&report("v3.1.2", "v3.1.3-beta5", "ok")).unwrap();
+        assert_eq!(
+            update_result_log_line(&req),
+            "update-result result=ok from=v3.1.2 to=v3.1.3-beta5"
+        );
+        let mut metrics = HashMap::new();
+        metrics.insert("pifinder_differ_sessions_total".to_string(), 3.0);
+        metrics.insert(update_result_series("ok"), 2.0);
+        metrics.insert(update_result_series("rolled-back"), 1.0);
+        assert_eq!(
+            render_counters(&metrics),
+            "# TYPE pifinder_differ_sessions_total counter\n\
+             pifinder_differ_sessions_total 3\n\
+             # TYPE pifinder_differ_update_results_total counter\n\
+             pifinder_differ_update_results_total{result=\"ok\"} 2\n\
+             pifinder_differ_update_results_total{result=\"rolled-back\"} 1\n"
+        );
     }
 
     #[test]

@@ -500,6 +500,44 @@
           "mode": "multi"
         }
       }
+    },
+    {
+      "type": "stat",
+      "title": "Update results",
+      "description": "How upgrades ended (POST /update-result). A device sends a report only when its user switches the setting on.",
+      "gridPos": {
+        "x": 0,
+        "y": 28,
+        "w": 12,
+        "h": 4
+      },
+      "datasource": "Prometheus",
+      "targets": [
+        {
+          "expr": "sum by (result) (increase(pifinder_differ_update_results_total[$__range]))",
+          "legendFormat": "{{result}}",
+          "refId": "A"
+        }
+      ],
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "decimals": 0
+        },
+        "overrides": []
+      },
+      "options": {
+        "reduceOptions": {
+          "calcs": [
+            "lastNotNull"
+          ],
+          "fields": "",
+          "values": false
+        },
+        "colorMode": "value",
+        "graphMode": "none",
+        "textMode": "value_and_name"
+      }
     }
   ]
 }

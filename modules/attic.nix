@@ -362,6 +362,16 @@ in
           transport http {
             # A request over the limit waits for a free connection.
             max_conns_per_host ${toString cfg.maxConnections}
+            # A request that atticd does not answer ends, so it frees its
+            # connection. Without these limits, requests that hung on a
+            # locked database (2026-12-20) held all connections, and every
+            # new request waited in Caddy for hours.
+            dial_timeout 5s
+            # atticd waits up to about 30 s for a locked database.
+            response_header_timeout 2m
+            # The longest pause in a download or an upload, not its length.
+            read_timeout 2m
+            write_timeout 2m
           }
         }
       '';

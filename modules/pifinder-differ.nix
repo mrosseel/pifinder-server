@@ -10,7 +10,7 @@
 #   GET  /pairs   every computed pair with sizes/ratios (observability)
 #   GET  /status  queues, counters, warm-run progress
 #   GET  /blobs/* the patch blobs
-#   POST /update-result  device reports how an upgrade ended → 204/400
+#   POST /update-result  device report on an upgrade → 204/400/413/503
 #
 # v0.2+ works from the cache itself, not from a nix store: closures,
 # references and chunk lists come from atticd's SQLite DB (read-only),

@@ -504,7 +504,7 @@
     {
       "type": "stat",
       "title": "Update results",
-      "description": "How upgrades ended (POST /update-result). A device sends a report only when its user switches the setting on.",
+      "description": "How upgrades ended (POST /update-result). A device sends a report only when its user sets Reports to Upgrades. A result that the differ does not know counts as other. The full reports are in update-results.jsonl in the state directory.",
       "gridPos": {
         "x": 0,
         "y": 28,

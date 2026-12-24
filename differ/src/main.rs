@@ -26,8 +26,9 @@
 //                  a warm run for exactly that step, in the demand lane.
 //                  The reply lists the target closure with NAR sizes, so a
 //                  device finds its missing paths without a nix dry run
-//   POST /update-result — a device reports how an upgrade ended. The differ
-//                  counts the result and writes one log line
+//   POST /update-result — a device reports how an upgrade ended. The body is
+//                  any JSON object: the differ stores it as it is, so a
+//                  device can send new fields without a change here
 //   POST /delta  — a device names a target and the bases it holds (demand)
 //   POST /deltas — the same for many targets in one request; the answer is a
 //                  stream of JSON lines, one per target as soon as its patch
@@ -48,6 +49,7 @@
 //   from the /delta response.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -110,11 +112,23 @@ const STREAM_MAX: Duration = Duration::from_secs(90);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 // A device's base_toplevel starts one warm run per step, not one per session.
 const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
-// POST /update-result: the results a device can report, the largest version
-// label, and the largest body. A valid body is less than 200 bytes.
-const UPDATE_RESULTS: [&str; 4] = ["ok", "failed", "no-space", "rolled-back"];
-const MAX_VERSION_LABEL: usize = 64;
-const MAX_UPDATE_RESULT_BODY: usize = 512;
+// POST /update-result: the largest body, and the largest size of the file that
+// holds the reports. A report is less than 600 bytes. When the file is full,
+// the route answers 503 and the device keeps its report.
+const MAX_UPDATE_RESULT_BODY: usize = 4096;
+const MAX_UPDATE_RESULTS_FILE: u64 = 64 * 1024 * 1024;
+// The results that have their own counter series. The client sets the text, so
+// each other text counts as "other".
+const UPDATE_RESULTS: [&str; 8] = [
+    "ok",
+    "failed",
+    "no-space",
+    "unavailable",
+    "unreachable",
+    "interrupted",
+    "rolled-back",
+    "unconfirmed",
+];
 
 // Rate limiting is budgeted PER UPDATE, not per IP: a device opens a session
 // naming its target toplevel, and the session's request budget is derived
@@ -168,6 +182,7 @@ struct App {
     job_done: tokio::sync::Notify,
     // Prometheus counters: the series ("name{labels}") and its value.
     metrics: Mutex<HashMap<String, f64>>,
+    update_results: Mutex<UpdateResults>,
     warm_seq: AtomicU64,
     rate: Mutex<HashMap<String, TokenBucket>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -1478,53 +1493,54 @@ fn update_start_body(token: &str, budget: i64, closure: &[(String, u64)]) -> ser
     })
 }
 
-#[derive(Deserialize)]
-struct UpdateResultReq {
-    from: String,
-    to: String,
-    result: String,
+/// The JSON object of an /update-result body. None = not a JSON object.
+fn parse_update_result(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(body).ok().filter(serde_json::Value::is_object)
 }
 
-/// A version label: 1 to MAX_VERSION_LABEL characters from A-Z a-z 0-9 . _ + -
-fn version_label_ok(v: &str) -> bool {
-    (1..=MAX_VERSION_LABEL).contains(&v.len())
-        && v.bytes().all(|c| c.is_ascii_alphanumeric() || b"._+-".contains(&c))
-}
-
-/// Parse and check an /update-result body. None = not a valid report.
-/// A valid report holds only safe characters, so it can go into a log line.
-fn parse_update_result(body: &[u8]) -> Option<UpdateResultReq> {
-    // Serde also reads a struct from a JSON array. Only an object is valid.
-    let value: serde_json::Value = serde_json::from_slice(body).ok()?;
-    if !value.is_object() {
-        return None;
-    }
-    let req: UpdateResultReq = serde_json::from_value(value).ok()?;
-    let ok = version_label_ok(&req.from)
-        && version_label_ok(&req.to)
-        && UPDATE_RESULTS.contains(&req.result.as_str());
-    ok.then_some(req)
-}
-
-/// The counter series for one result. The versions are not labels, because
-/// the client sets them.
-fn update_result_series(result: &str) -> String {
+/// The counter series for one report.
+fn update_result_series(report: &serde_json::Value) -> String {
+    let result = report["result"].as_str().unwrap_or_default();
+    let result = UPDATE_RESULTS.into_iter().find(|known| *known == result).unwrap_or("other");
     format!("pifinder_differ_update_results_total{{result=\"{result}\"}}")
 }
 
-/// The log line for one report. Loki reads the versions from this line.
-fn update_result_log_line(req: &UpdateResultReq) -> String {
-    format!("update-result result={} from={} to={}", req.result, req.from, req.to)
+/// The file of the update reports: one JSON line {"time", "report"} each.
+struct UpdateResults {
+    path: PathBuf,
+    max_bytes: u64,
 }
 
-/// A device reports how an upgrade ended. The differ counts the result and
-/// logs it, and keeps nothing else (no IP address, no row).
+impl UpdateResults {
+    fn bytes(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|md| md.len()).unwrap_or(0)
+    }
+
+    fn append(&self, time: u64, report: &serde_json::Value) -> Result<()> {
+        let line = format!("{}\n", serde_json::json!({ "time": time, "report": report }));
+        if self.bytes() + line.len() as u64 > self.max_bytes {
+            bail!("{} is full", self.path.display());
+        }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// A device reports how an upgrade ended. The differ stores the report with
+/// the time, counts the result and logs the report. It does not store the IP
+/// address.
 async fn post_update_result(State(app): State<Arc<App>>, body: Bytes) -> Response {
-    let Some(req) = parse_update_result(&body) else {
-        return (StatusCode::BAD_REQUEST, "bad update result").into_response();
+    let Some(report) = parse_update_result(&body) else {
+        return (StatusCode::BAD_REQUEST, "not a JSON object").into_response();
     };
-    count(&app, &update_result_series(&req.result), 1.0);
-    log(&update_result_log_line(&req));
+    if let Err(e) = app.update_results.lock().unwrap().append(now_unix(), &report) {
+        log(&format!("update-result not stored: {e:#}"));
+        return (StatusCode::SERVICE_UNAVAILABLE, "cannot store the report").into_response();
+    }
+    count(&app, &update_result_series(&report), 1.0);
+    // serde_json writes a newline in a string as \n, so this is one line.
+    log(&format!("update-result {report}"));
     StatusCode::NO_CONTENT.into_response()
 }
 
@@ -1989,6 +2005,7 @@ async fn get_metrics(State(app): State<Arc<App>>) -> Response {
         ("pifinder_differ_nar_cache_files", nc_files as f64),
         ("pifinder_differ_blob_bytes", blob_bytes as f64),
         ("pifinder_differ_blob_files", blob_files as f64),
+        ("pifinder_differ_update_results_bytes", app.update_results.lock().unwrap().bytes() as f64),
         ("pifinder_differ_upstream_known", app.upstream_mem.lock().unwrap().len() as f64),
     ];
     let mut typed_g: HashSet<&str> = HashSet::new();
@@ -2118,6 +2135,10 @@ async fn main() -> Result<()> {
         meta_dir: state_dir.join("meta"),
         tmp_dir: state_dir.join("tmp"),
         nar_cache_dir: state_dir.join("narcache"),
+        update_results: Mutex::new(UpdateResults {
+            path: state_dir.join("update-results.jsonl"),
+            max_bytes: MAX_UPDATE_RESULTS_FILE,
+        }),
         nar_cache_max,
         attic_url,
         attic_db,
@@ -2320,62 +2341,75 @@ mod tests {
         assert_eq!(listed[0][1], 31457280u64);
     }
 
-    fn report(from: &str, to: &str, result: &str) -> Vec<u8> {
-        serde_json::json!({"from": from, "to": to, "result": result}).to_string().into_bytes()
-    }
-
     #[test]
-    fn parse_update_result_accepts_each_result() {
-        for result in ["ok", "failed", "no-space", "rolled-back"] {
-            let req = parse_update_result(&report("v3.1.2", "v3.1.3-beta5", result)).unwrap();
-            assert_eq!(req.result, result);
-            assert_eq!(req.from, "v3.1.2");
-            assert_eq!(req.to, "v3.1.3-beta5");
-        }
-        let long = "a".repeat(64);
-        assert!(parse_update_result(&report(&long, "1.0_rc+git.2", "ok")).is_some());
-    }
-
-    #[test]
-    fn parse_update_result_rejects_bad_reports() {
-        for result in ["", "OK", "success", "ok ", "rolled_back"] {
-            assert!(parse_update_result(&report("v1", "v2", result)).is_none(), "{result:?}");
-        }
-        let long = "a".repeat(65);
-        for bad in ["", long.as_str(), "v3#1", "v3 1", "v3\n1", "v3/1", "v3é"] {
-            assert!(parse_update_result(&report(bad, "v2", "ok")).is_none(), "{bad:?}");
-            assert!(parse_update_result(&report("v1", bad, "ok")).is_none(), "{bad:?}");
-        }
+    fn parse_update_result_accepts_each_json_object() {
         for body in [
-            &b"not json"[..],
-            br#"{"from": "v1", "to": "v2"}"#,
-            br#"{"from": "v1", "result": "ok"}"#,
-            br#"{"from": 1, "to": "v2", "result": "ok"}"#,
-            br#"["v1", "v2", "ok"]"#,
-            b"",
+            &br#"{"v": 1, "from": "v3.1.2", "to": "v3.1.3", "result": "ok"}"#[..],
+            br#"{"result": 7, "new": {"field": [1, 2]}}"#,
+            b"{}",
         ] {
+            assert!(parse_update_result(body).is_some(), "{}", String::from_utf8_lossy(body));
+        }
+        for body in [&b"not json"[..], br#"["ok"]"#, b"1", br#"{"a": 1} x"#, b"{\"a\": \"\xff\"}", b""] {
             assert!(parse_update_result(body).is_none(), "{}", String::from_utf8_lossy(body));
         }
     }
 
     #[test]
-    fn update_result_has_a_result_label_and_a_log_line() {
-        let req = parse_update_result(&report("v3.1.2", "v3.1.3-beta5", "ok")).unwrap();
+    fn update_result_series_has_only_known_labels() {
+        let series = |report| update_result_series(&report);
+        for result in UPDATE_RESULTS {
+            assert_eq!(
+                series(serde_json::json!({ "result": result })),
+                format!("pifinder_differ_update_results_total{{result=\"{result}\"}}")
+            );
+        }
+        let other = "pifinder_differ_update_results_total{result=\"other\"}";
+        assert_eq!(series(serde_json::json!({ "result": "x\"} 1\n" })), other);
+        assert_eq!(series(serde_json::json!({ "result": 7 })), other);
+        assert_eq!(series(serde_json::json!({})), other);
+    }
+
+    #[test]
+    fn update_results_stores_one_line_per_report_up_to_the_limit() {
+        let dir = std::env::temp_dir().join(format!("differ-update-results-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut results = UpdateResults { path: dir.join("results.jsonl"), max_bytes: 4096 };
+        assert_eq!(results.bytes(), 0);
+        let first = serde_json::json!({ "result": "ok", "new": { "text": "a\nb" } });
+        results.append(5, &first).unwrap();
+        results.append(6, &serde_json::json!({})).unwrap();
+
+        let text = std::fs::read_to_string(&results.path).unwrap();
+        let lines: Vec<serde_json::Value> =
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
         assert_eq!(
-            update_result_log_line(&req),
-            "update-result result=ok from=v3.1.2 to=v3.1.3-beta5"
+            lines,
+            [
+                serde_json::json!({ "time": 5, "report": first }),
+                serde_json::json!({ "time": 6, "report": {} }),
+            ]
         );
+
+        results.max_bytes = results.bytes();
+        assert!(results.append(7, &serde_json::json!({})).is_err());
+        assert_eq!(results.bytes(), text.len() as u64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_counters_writes_one_type_line_per_metric() {
         let mut metrics = HashMap::new();
-        metrics.insert("pifinder_differ_sessions_total".to_string(), 3.0);
-        metrics.insert(update_result_series("ok"), 2.0);
-        metrics.insert(update_result_series("rolled-back"), 1.0);
+        metrics.insert("a_total".to_string(), 3.0);
+        metrics.insert("b_total{result=\"ok\"}".to_string(), 2.0);
+        metrics.insert("b_total{result=\"other\"}".to_string(), 1.0);
         assert_eq!(
             render_counters(&metrics),
-            "# TYPE pifinder_differ_sessions_total counter\n\
-             pifinder_differ_sessions_total 3\n\
-             # TYPE pifinder_differ_update_results_total counter\n\
-             pifinder_differ_update_results_total{result=\"ok\"} 2\n\
-             pifinder_differ_update_results_total{result=\"rolled-back\"} 1\n"
+            "# TYPE a_total counter\n\
+             a_total 3\n\
+             # TYPE b_total counter\n\
+             b_total{result=\"ok\"} 2\n\
+             b_total{result=\"other\"} 1\n"
         );
     }
 

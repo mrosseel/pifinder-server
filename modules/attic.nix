@@ -90,10 +90,22 @@ in
       type = lib.types.ints.positive;
       default = 16;
       description = ''
-        The maximum number of requests that Caddy sends to atticd at the
-        same time, for all clients together. A request over the limit waits
-        in Caddy until a request ends. A device downloads one NAR after the
-        other, so the limit makes downloads slower, not failed.
+        The maximum number of NAR downloads and uploads that Caddy sends to
+        atticd at the same time, for all clients together. A request over
+        the limit waits in Caddy until a request ends. A device downloads
+        one NAR after the other, so the limit makes downloads slower, not
+        failed. The small requests have their own limit,
+        maxMetadataConnections, so that long transfers cannot block them.
+      '';
+    };
+
+    maxMetadataConnections = lib.mkOption {
+      type = lib.types.ints.positive;
+      default = 64;
+      description = ''
+        The maximum number of small requests (nix-cache-info, .narinfo and
+        the other API calls) that Caddy sends to atticd at the same time.
+        They answer in milliseconds and never wait for a NAR transfer.
       '';
     };
 
@@ -356,12 +368,40 @@ in
       # Clients are the Nix daemon and attic push, not browsers: no HTML
       # headers, and no cap on the size of an upload.
       virtualHosts.${cfg.domain}.extraConfig = ''
-        reverse_proxy ${loopback} {
-          # Don't buffer request bodies: push uploads can be many MB.
-          flush_interval -1
-          transport http {
-            # A request over the limit waits for a free connection.
-            max_conns_per_host ${toString cfg.maxConnections}
+        # The large transfers (NAR downloads, uploads of attic push) and the
+        # small requests go through two proxies, each with its own
+        # connections. On 2026-12-20 the long downloads of many CI jobs held
+        # all connections, and even nix-cache-info waited for minutes.
+        @transfer path /*/nar/* /_api/v1/upload-path
+        handle @transfer {
+          reverse_proxy ${loopback} {
+            # Don't buffer request bodies: push uploads can be many MB.
+            flush_interval -1
+            transport http {
+              # A request over the limit waits for a free connection.
+              max_conns_per_host ${toString cfg.maxConnections}
+              # A request that atticd does not answer ends, so it frees its
+              # connection. Without these limits, requests that hung on a
+              # locked database (2026-12-20) held all connections, and every
+              # new request waited in Caddy for hours.
+              dial_timeout 5s
+              # atticd waits up to about 30 s for a locked database.
+              response_header_timeout 2m
+              # The longest pause in a download or an upload, not its length.
+              read_timeout 2m
+              write_timeout 2m
+            }
+          }
+        }
+        handle {
+          reverse_proxy ${loopback} {
+            transport http {
+              max_conns_per_host ${toString cfg.maxMetadataConnections}
+              dial_timeout 5s
+              response_header_timeout 1m
+              read_timeout 1m
+              write_timeout 1m
+            }
           }
         }
       '';

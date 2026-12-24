@@ -26,6 +26,13 @@
 //                  a warm run for exactly that step, in the demand lane.
 //                  The reply lists the target closure with NAR sizes, so a
 //                  device finds its missing paths without a nix dry run
+//   POST /update-result — a device reports how an upgrade ended. The body is
+//                  any JSON object: the differ stores it as it is, so a
+//                  device can send new fields without a change here
+//   POST /update-diagnostics — the diagnostics record of a failed upgrade,
+//                  with the system logs. The differ stores it under its
+//                  SHA-256, which the report then names, and deletes it after
+//                  90 days
 //   POST /delta  — a device names a target and the bases it holds (demand)
 //   POST /deltas — the same for many targets in one request; the answer is a
 //                  stream of JSON lines, one per target as soon as its patch
@@ -46,6 +53,7 @@
 //   from the /delta response.
 
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -53,7 +61,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
-use axum::extract::{Path as AxPath, State};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, Path as AxPath, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -107,6 +116,30 @@ const STREAM_MAX: Duration = Duration::from_secs(90);
 const STREAM_HEARTBEAT: Duration = Duration::from_secs(10);
 // A device's base_toplevel starts one warm run per step, not one per session.
 const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
+// POST /update-result: the largest body, and the largest size of the file that
+// holds the reports. A report is less than 600 bytes. When the file is full,
+// the route answers 503 and the device keeps its report.
+const MAX_UPDATE_RESULT_BODY: usize = 4096;
+const MAX_UPDATE_RESULTS_FILE: u64 = 64 * 1024 * 1024;
+// The device stops a diagnostics record at this size (nixos/pkgs/diagnostics.nix
+// in the PiFinder repo).
+const MAX_DIAGNOSTICS_BODY: usize = 1024 * 1024;
+const MAX_DIAGNOSTICS_BYTES: u64 = 256 * 1024 * 1024;
+// The device tells its user this number.
+const DIAGNOSTICS_MAX_AGE: Duration = Duration::from_secs(90 * 86_400);
+const DIAGNOSTICS_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
+// The results that have their own counter series. The client sets the text, so
+// each other text counts as "other".
+const UPDATE_RESULTS: [&str; 8] = [
+    "ok",
+    "failed",
+    "no-space",
+    "unavailable",
+    "unreachable",
+    "interrupted",
+    "rolled-back",
+    "unconfirmed",
+];
 
 // Rate limiting is budgeted PER UPDATE, not per IP: a device opens a session
 // naming its target toplevel, and the session's request budget is derived
@@ -115,11 +148,12 @@ const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
 // useless to inflate (targets must exist in the attic DB or a pack cache).
 //
 // The only per-IP bucket left guards the cheap unauthenticated routes
-// (/update-start minting and /health). Loopback traffic (no X-Forwarded-For,
-// i.e. not via Caddy) bypasses limiting entirely — that is the ops surface.
+// (/update-start minting, the two report routes and /health). Loopback traffic
+// (no X-Forwarded-For, i.e. not via Caddy) bypasses limiting entirely — that is the ops surface.
 const RL_IP_BURST: f64 = 100.0;
 const RL_IP_REFILL_PER_SEC: f64 = 1.0;
 const RL_MINT_COST: f64 = 5.0;
+const RL_DIAGNOSTICS_COST: f64 = 20.0;
 const RL_MAX_TRACKED_IPS: usize = 10_000;
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const SESSION_SLACK: i64 = 200; // headroom over 2×closure for retries
@@ -160,6 +194,8 @@ struct App {
     job_done: tokio::sync::Notify,
     // Prometheus counters: the series ("name{labels}") and its value.
     metrics: Mutex<HashMap<String, f64>>,
+    update_results: Mutex<UpdateResults>,
+    diagnostics: Mutex<DiagnosticsStore>,
     warm_seq: AtomicU64,
     rate: Mutex<HashMap<String, TokenBucket>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -1381,8 +1417,9 @@ async fn rate_limit_mw(
     };
     let path = req.uri().path();
     let allowed = match path {
-        "/health" => ip_allow(&app, &ip, 1.0),
+        "/health" | "/update-result" => ip_allow(&app, &ip, 1.0),
         "/update-start" => ip_allow(&app, &ip, RL_MINT_COST),
+        "/update-diagnostics" => ip_allow(&app, &ip, RL_DIAGNOSTICS_COST),
         // Everything else public is budgeted per update session.
         _ => req
             .headers()
@@ -1468,6 +1505,131 @@ fn update_start_body(token: &str, budget: i64, closure: &[(String, u64)]) -> ser
         "expires_in": SESSION_TTL.as_secs(),
         "closure": closure,
     })
+}
+
+/// The JSON object of an /update-result body. None = not a JSON object.
+fn parse_update_result(body: &[u8]) -> Option<serde_json::Value> {
+    serde_json::from_slice(body).ok().filter(serde_json::Value::is_object)
+}
+
+/// The counter series for one report.
+fn update_result_series(report: &serde_json::Value) -> String {
+    let result = report["result"].as_str().unwrap_or_default();
+    let result = UPDATE_RESULTS.into_iter().find(|known| *known == result).unwrap_or("other");
+    format!("pifinder_differ_update_results_total{{result=\"{result}\"}}")
+}
+
+/// The file of the update reports: one JSON line {"time", "report"} each.
+struct UpdateResults {
+    path: PathBuf,
+    max_bytes: u64,
+}
+
+impl UpdateResults {
+    fn bytes(&self) -> u64 {
+        std::fs::metadata(&self.path).map(|md| md.len()).unwrap_or(0)
+    }
+
+    fn append(&self, time: u64, report: &serde_json::Value) -> Result<()> {
+        let line = format!("{}\n", serde_json::json!({ "time": time, "report": report }));
+        if self.bytes() + line.len() as u64 > self.max_bytes {
+            bail!("{} is full", self.path.display());
+        }
+        let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&self.path)?;
+        file.write_all(line.as_bytes())?;
+        Ok(())
+    }
+}
+
+/// A device reports how an upgrade ended. The differ stores the report with
+/// the time, counts the result and logs the report. It does not store the IP
+/// address.
+async fn post_update_result(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    let Some(report) = parse_update_result(&body) else {
+        return (StatusCode::BAD_REQUEST, "not a JSON object").into_response();
+    };
+    if let Err(e) = app.update_results.lock().unwrap().append(now_unix(), &report) {
+        log(&format!("update-result not stored: {e:#}"));
+        return (StatusCode::SERVICE_UNAVAILABLE, "cannot store the report").into_response();
+    }
+    count(&app, &update_result_series(&report), 1.0);
+    // serde_json writes a newline in a string as \n, so this is one line.
+    log(&format!("update-result {report}"));
+    StatusCode::NO_CONTENT.into_response()
+}
+
+/// The folder of the diagnostics records: one file for each, `<sha256>.txt`.
+struct DiagnosticsStore {
+    dir: PathBuf,
+    max_bytes: u64,
+    max_age: Duration,
+}
+
+impl DiagnosticsStore {
+    /// Store one record and return its SHA-256. The same record twice gives
+    /// one file.
+    fn store(&self, record: &[u8]) -> Result<String> {
+        let sha256 = hex::encode(Sha256::digest(record));
+        let tmp = self.dir.join(".incoming");
+        std::fs::write(&tmp, record)?;
+        std::fs::rename(&tmp, self.dir.join(format!("{sha256}.txt")))?;
+        self.prune(SystemTime::now())?;
+        Ok(sha256)
+    }
+
+    /// Delete the records that are too old, and then the oldest ones until
+    /// the folder is within its limit.
+    fn prune(&self, now: SystemTime) -> Result<()> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let md = entry.metadata()?;
+            files.push((md.modified()?, md.len(), entry.path()));
+        }
+        files.sort();
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        for (modified, len, path) in files {
+            let age = now.duration_since(modified).unwrap_or_default();
+            if age <= self.max_age && total <= self.max_bytes {
+                break;
+            }
+            std::fs::remove_file(&path)?;
+            total -= len;
+        }
+        Ok(())
+    }
+}
+
+/// A device sends the diagnostics record of an upgrade that failed. The logs
+/// in it can name a WiFi network, so no route gives it out: it is only a file
+/// on this host.
+async fn post_update_diagnostics(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "empty record").into_response();
+    }
+    let stored = app.diagnostics.lock().unwrap().store(&body);
+    match stored {
+        Ok(sha256) => {
+            count(&app, "pifinder_differ_update_diagnostics_total", 1.0);
+            log(&format!("update-diagnostics {sha256} {} bytes", body.len()));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            log(&format!("update-diagnostics not stored: {e:#}"));
+            (StatusCode::SERVICE_UNAVAILABLE, "cannot store the record").into_response()
+        }
+    }
+}
+
+/// Delete the old records also when no new one comes in.
+async fn prune_diagnostics_loop(app: Arc<App>) {
+    let mut interval = tokio::time::interval(DIAGNOSTICS_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        if let Err(e) = app.diagnostics.lock().unwrap().prune(SystemTime::now()) {
+            log(&format!("old diagnostics records not deleted: {e:#}"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1899,22 +2061,29 @@ fn dir_bytes(dir: &Path) -> (usize, u64) {
         .fold((0, 0), |(n, b), md| (n + 1, b + md.len()))
 }
 
-/// Prometheus text format. Counters from `metrics`, gauges read now.
-async fn get_metrics(State(app): State<Arc<App>>) -> Response {
-    let (nc_files, nc_bytes) = nar_cache_stats(&app);
-    let (blob_files, blob_bytes) = dir_bytes(&app.blob_dir);
+/// The counters in Prometheus text format, sorted by series, with one TYPE
+/// line per metric name.
+fn render_counters(metrics: &HashMap<String, f64>) -> String {
     let mut out = String::new();
-    let mut series: Vec<(String, f64)> =
-        app.metrics.lock().unwrap().iter().map(|(k, v)| (k.clone(), *v)).collect();
-    series.sort_by(|a, b| a.0.cmp(&b.0));
-    let mut typed: HashSet<String> = HashSet::new();
+    let mut series: Vec<(&String, &f64)> = metrics.iter().collect();
+    series.sort_by(|a, b| a.0.cmp(b.0));
+    let mut typed: HashSet<&str> = HashSet::new();
     for (name, value) in series {
-        let base = name.split('{').next().unwrap_or(&name).to_string();
-        if typed.insert(base.clone()) {
+        let base = name.split('{').next().unwrap_or(name);
+        if typed.insert(base) {
             out.push_str(&format!("# TYPE {base} counter\n"));
         }
         out.push_str(&format!("{name} {value}\n"));
     }
+    out
+}
+
+/// Prometheus text format. Counters from `metrics`, gauges read now.
+async fn get_metrics(State(app): State<Arc<App>>) -> Response {
+    let (nc_files, nc_bytes) = nar_cache_stats(&app);
+    let (blob_files, blob_bytes) = dir_bytes(&app.blob_dir);
+    let (_, diagnostics_bytes) = dir_bytes(&app.diagnostics.lock().unwrap().dir);
+    let mut out = render_counters(&app.metrics.lock().unwrap());
     let gauges = [
         ("pifinder_differ_queue_length{lane=\"demand\"}", app.demand.lock().unwrap().len() as f64),
         ("pifinder_differ_queue_length{lane=\"warm\"}", app.warm.lock().unwrap().len() as f64),
@@ -1925,6 +2094,8 @@ async fn get_metrics(State(app): State<Arc<App>>) -> Response {
         ("pifinder_differ_nar_cache_files", nc_files as f64),
         ("pifinder_differ_blob_bytes", blob_bytes as f64),
         ("pifinder_differ_blob_files", blob_files as f64),
+        ("pifinder_differ_update_results_bytes", app.update_results.lock().unwrap().bytes() as f64),
+        ("pifinder_differ_update_diagnostics_bytes", diagnostics_bytes as f64),
         ("pifinder_differ_upstream_known", app.upstream_mem.lock().unwrap().len() as f64),
     ];
     let mut typed_g: HashSet<&str> = HashSet::new();
@@ -2054,6 +2225,15 @@ async fn main() -> Result<()> {
         meta_dir: state_dir.join("meta"),
         tmp_dir: state_dir.join("tmp"),
         nar_cache_dir: state_dir.join("narcache"),
+        update_results: Mutex::new(UpdateResults {
+            path: state_dir.join("update-results.jsonl"),
+            max_bytes: MAX_UPDATE_RESULTS_FILE,
+        }),
+        diagnostics: Mutex::new(DiagnosticsStore {
+            dir: state_dir.join("update-diagnostics"),
+            max_bytes: MAX_DIAGNOSTICS_BYTES,
+            max_age: DIAGNOSTICS_MAX_AGE,
+        }),
         nar_cache_max,
         attic_url,
         attic_db,
@@ -2084,12 +2264,15 @@ async fn main() -> Result<()> {
     for upstream in &app.upstreams {
         std::fs::create_dir_all(&upstream.dir)?;
     }
+    std::fs::create_dir_all(&app.diagnostics.lock().unwrap().dir)?;
     // Stale workdirs from a previous crash.
     if let Ok(rd) = std::fs::read_dir(&app.tmp_dir) {
         for entry in rd.flatten() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+
+    tokio::spawn(prune_diagnostics_loop(app.clone()));
 
     let refines = requeue_refines(&app);
     for _ in 0..workers {
@@ -2114,6 +2297,14 @@ async fn main() -> Result<()> {
         .route("/delta", post(post_delta))
         .route("/deltas", post(post_deltas))
         .route("/update-start", post(post_update_start))
+        .route(
+            "/update-result",
+            post(post_update_result).layer(DefaultBodyLimit::max(MAX_UPDATE_RESULT_BODY)),
+        )
+        .route(
+            "/update-diagnostics",
+            post(post_update_diagnostics).layer(DefaultBodyLimit::max(MAX_DIAGNOSTICS_BODY)),
+        )
         .route("/warm", post(post_warm))
         .route("/blobs/:name", get(get_blob))
         .layer(axum::middleware::from_fn_with_state(app.clone(), rate_limit_mw))
@@ -2250,6 +2441,110 @@ mod tests {
         assert_eq!(listed.len(), 2);
         assert_eq!(listed[0][0], format!("/nix/store/{H}-glibc-2.42-84"));
         assert_eq!(listed[0][1], 31457280u64);
+    }
+
+    #[test]
+    fn parse_update_result_accepts_each_json_object() {
+        for body in [
+            &br#"{"v": 1, "from": "v3.1.2", "to": "v3.1.3", "result": "ok"}"#[..],
+            br#"{"result": 7, "new": {"field": [1, 2]}}"#,
+            b"{}",
+        ] {
+            assert!(parse_update_result(body).is_some(), "{}", String::from_utf8_lossy(body));
+        }
+        for body in [&b"not json"[..], br#"["ok"]"#, b"1", br#"{"a": 1} x"#, b"{\"a\": \"\xff\"}", b""] {
+            assert!(parse_update_result(body).is_none(), "{}", String::from_utf8_lossy(body));
+        }
+    }
+
+    #[test]
+    fn update_result_series_has_only_known_labels() {
+        let series = |report| update_result_series(&report);
+        for result in UPDATE_RESULTS {
+            assert_eq!(
+                series(serde_json::json!({ "result": result })),
+                format!("pifinder_differ_update_results_total{{result=\"{result}\"}}")
+            );
+        }
+        let other = "pifinder_differ_update_results_total{result=\"other\"}";
+        assert_eq!(series(serde_json::json!({ "result": "x\"} 1\n" })), other);
+        assert_eq!(series(serde_json::json!({ "result": 7 })), other);
+        assert_eq!(series(serde_json::json!({})), other);
+    }
+
+    #[test]
+    fn update_results_stores_one_line_per_report_up_to_the_limit() {
+        let dir = std::env::temp_dir().join(format!("differ-update-results-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut results = UpdateResults { path: dir.join("results.jsonl"), max_bytes: 4096 };
+        assert_eq!(results.bytes(), 0);
+        let first = serde_json::json!({ "result": "ok", "new": { "text": "a\nb" } });
+        results.append(5, &first).unwrap();
+        results.append(6, &serde_json::json!({})).unwrap();
+
+        let text = std::fs::read_to_string(&results.path).unwrap();
+        let lines: Vec<serde_json::Value> =
+            text.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(
+            lines,
+            [
+                serde_json::json!({ "time": 5, "report": first }),
+                serde_json::json!({ "time": 6, "report": {} }),
+            ]
+        );
+
+        results.max_bytes = results.bytes();
+        assert!(results.append(7, &serde_json::json!({})).is_err());
+        assert_eq!(results.bytes(), text.len() as u64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_store_keeps_the_newest_records_up_to_its_limits() {
+        let dir = std::env::temp_dir().join(format!("differ-diagnostics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hour = Duration::from_secs(3600);
+        let store = DiagnosticsStore { dir: dir.clone(), max_bytes: 10, max_age: hour };
+        let start = SystemTime::now();
+        let path = |sha256: &str| dir.join(format!("{sha256}.txt"));
+        let set_age = |sha256: &str, minutes: u32| {
+            let file = std::fs::File::options().write(true).open(path(sha256)).unwrap();
+            file.set_modified(start - Duration::from_secs(60) * minutes).unwrap();
+        };
+
+        // The same record twice is one file. Any bytes are a record.
+        let first = store.store(b"aa\xff\xfe").unwrap();
+        assert_eq!(first, hex::encode(Sha256::digest(b"aa\xff\xfe")));
+        assert_eq!(store.store(b"aa\xff\xfe").unwrap(), first);
+        assert_eq!(dir_bytes(&dir), (1, 4));
+
+        // Over the size limit: the oldest one goes.
+        set_age(&first, 20);
+        let second = store.store(b"bbbb").unwrap();
+        set_age(&second, 10);
+        let third = store.store(b"cccc").unwrap();
+        assert!(!path(&first).exists() && path(&second).exists() && path(&third).exists());
+
+        // Over the age limit.
+        store.prune(start + Duration::from_secs(55 * 60)).unwrap();
+        assert!(!path(&second).exists() && path(&third).exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn render_counters_writes_one_type_line_per_metric() {
+        let mut metrics = HashMap::new();
+        metrics.insert("a_total".to_string(), 3.0);
+        metrics.insert("b_total{result=\"ok\"}".to_string(), 2.0);
+        metrics.insert("b_total{result=\"other\"}".to_string(), 1.0);
+        assert_eq!(
+            render_counters(&metrics),
+            "# TYPE a_total counter\n\
+             a_total 3\n\
+             # TYPE b_total counter\n\
+             b_total{result=\"ok\"} 2\n\
+             b_total{result=\"other\"} 1\n"
+        );
     }
 
     #[test]

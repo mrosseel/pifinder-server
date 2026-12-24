@@ -35,7 +35,7 @@ SSH).
 
 ```caddyfile
 deltas.pifinder.eu {
-  @public path /delta /deltas /update-start /update-result /blobs/* /health
+  @public path /delta /deltas /update-start /update-result /update-diagnostics /blobs/* /health
 
   # handle blocks, not a bare `respond`: respond sorts BEFORE reverse_proxy
   # in Caddy's directive order and would 403 everything.

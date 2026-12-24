@@ -29,6 +29,10 @@
 //   POST /update-result — a device reports how an upgrade ended. The body is
 //                  any JSON object: the differ stores it as it is, so a
 //                  device can send new fields without a change here
+//   POST /update-diagnostics — the diagnostics record of a failed upgrade,
+//                  with the system logs. The differ stores it under its
+//                  SHA-256, which the report then names, and deletes it after
+//                  90 days
 //   POST /delta  — a device names a target and the bases it holds (demand)
 //   POST /deltas — the same for many targets in one request; the answer is a
 //                  stream of JSON lines, one per target as soon as its patch
@@ -117,6 +121,13 @@ const PRIORITY_WARM_TTL: Duration = Duration::from_secs(3600);
 // the route answers 503 and the device keeps its report.
 const MAX_UPDATE_RESULT_BODY: usize = 4096;
 const MAX_UPDATE_RESULTS_FILE: u64 = 64 * 1024 * 1024;
+// The device stops a diagnostics record at this size (nixos/pkgs/diagnostics.nix
+// in the PiFinder repo).
+const MAX_DIAGNOSTICS_BODY: usize = 1024 * 1024;
+const MAX_DIAGNOSTICS_BYTES: u64 = 256 * 1024 * 1024;
+// The device tells its user this number.
+const DIAGNOSTICS_MAX_AGE: Duration = Duration::from_secs(90 * 86_400);
+const DIAGNOSTICS_PRUNE_INTERVAL: Duration = Duration::from_secs(6 * 3600);
 // The results that have their own counter series. The client sets the text, so
 // each other text counts as "other".
 const UPDATE_RESULTS: [&str; 8] = [
@@ -137,11 +148,12 @@ const UPDATE_RESULTS: [&str; 8] = [
 // useless to inflate (targets must exist in the attic DB or a pack cache).
 //
 // The only per-IP bucket left guards the cheap unauthenticated routes
-// (/update-start minting, /update-result and /health). Loopback traffic (no X-Forwarded-For,
-// i.e. not via Caddy) bypasses limiting entirely — that is the ops surface.
+// (/update-start minting, the two report routes and /health). Loopback traffic
+// (no X-Forwarded-For, i.e. not via Caddy) bypasses limiting entirely — that is the ops surface.
 const RL_IP_BURST: f64 = 100.0;
 const RL_IP_REFILL_PER_SEC: f64 = 1.0;
 const RL_MINT_COST: f64 = 5.0;
+const RL_DIAGNOSTICS_COST: f64 = 20.0;
 const RL_MAX_TRACKED_IPS: usize = 10_000;
 const SESSION_TTL: Duration = Duration::from_secs(3600);
 const SESSION_SLACK: i64 = 200; // headroom over 2×closure for retries
@@ -183,6 +195,7 @@ struct App {
     // Prometheus counters: the series ("name{labels}") and its value.
     metrics: Mutex<HashMap<String, f64>>,
     update_results: Mutex<UpdateResults>,
+    diagnostics: Mutex<DiagnosticsStore>,
     warm_seq: AtomicU64,
     rate: Mutex<HashMap<String, TokenBucket>>,
     sessions: Mutex<HashMap<String, Session>>,
@@ -1406,6 +1419,7 @@ async fn rate_limit_mw(
     let allowed = match path {
         "/health" | "/update-result" => ip_allow(&app, &ip, 1.0),
         "/update-start" => ip_allow(&app, &ip, RL_MINT_COST),
+        "/update-diagnostics" => ip_allow(&app, &ip, RL_DIAGNOSTICS_COST),
         // Everything else public is budgeted per update session.
         _ => req
             .headers()
@@ -1542,6 +1556,80 @@ async fn post_update_result(State(app): State<Arc<App>>, body: Bytes) -> Respons
     // serde_json writes a newline in a string as \n, so this is one line.
     log(&format!("update-result {report}"));
     StatusCode::NO_CONTENT.into_response()
+}
+
+/// The folder of the diagnostics records: one file for each, `<sha256>.txt`.
+struct DiagnosticsStore {
+    dir: PathBuf,
+    max_bytes: u64,
+    max_age: Duration,
+}
+
+impl DiagnosticsStore {
+    /// Store one record and return its SHA-256. The same record twice gives
+    /// one file.
+    fn store(&self, record: &[u8]) -> Result<String> {
+        let sha256 = hex::encode(Sha256::digest(record));
+        let tmp = self.dir.join(".incoming");
+        std::fs::write(&tmp, record)?;
+        std::fs::rename(&tmp, self.dir.join(format!("{sha256}.txt")))?;
+        self.prune(SystemTime::now())?;
+        Ok(sha256)
+    }
+
+    /// Delete the records that are too old, and then the oldest ones until
+    /// the folder is within its limit.
+    fn prune(&self, now: SystemTime) -> Result<()> {
+        let mut files = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let md = entry.metadata()?;
+            files.push((md.modified()?, md.len(), entry.path()));
+        }
+        files.sort();
+        let mut total: u64 = files.iter().map(|(_, len, _)| len).sum();
+        for (modified, len, path) in files {
+            let age = now.duration_since(modified).unwrap_or_default();
+            if age <= self.max_age && total <= self.max_bytes {
+                break;
+            }
+            std::fs::remove_file(&path)?;
+            total -= len;
+        }
+        Ok(())
+    }
+}
+
+/// A device sends the diagnostics record of an upgrade that failed. The logs
+/// in it can name a WiFi network, so no route gives it out: it is only a file
+/// on this host.
+async fn post_update_diagnostics(State(app): State<Arc<App>>, body: Bytes) -> Response {
+    if body.is_empty() {
+        return (StatusCode::BAD_REQUEST, "empty record").into_response();
+    }
+    let stored = app.diagnostics.lock().unwrap().store(&body);
+    match stored {
+        Ok(sha256) => {
+            count(&app, "pifinder_differ_update_diagnostics_total", 1.0);
+            log(&format!("update-diagnostics {sha256} {} bytes", body.len()));
+            StatusCode::NO_CONTENT.into_response()
+        }
+        Err(e) => {
+            log(&format!("update-diagnostics not stored: {e:#}"));
+            (StatusCode::SERVICE_UNAVAILABLE, "cannot store the record").into_response()
+        }
+    }
+}
+
+/// Delete the old records also when no new one comes in.
+async fn prune_diagnostics_loop(app: Arc<App>) {
+    let mut interval = tokio::time::interval(DIAGNOSTICS_PRUNE_INTERVAL);
+    loop {
+        interval.tick().await;
+        if let Err(e) = app.diagnostics.lock().unwrap().prune(SystemTime::now()) {
+            log(&format!("old diagnostics records not deleted: {e:#}"));
+        }
+    }
 }
 
 // ---------------------------------------------------------------- HTTP
@@ -1994,6 +2082,7 @@ fn render_counters(metrics: &HashMap<String, f64>) -> String {
 async fn get_metrics(State(app): State<Arc<App>>) -> Response {
     let (nc_files, nc_bytes) = nar_cache_stats(&app);
     let (blob_files, blob_bytes) = dir_bytes(&app.blob_dir);
+    let (_, diagnostics_bytes) = dir_bytes(&app.diagnostics.lock().unwrap().dir);
     let mut out = render_counters(&app.metrics.lock().unwrap());
     let gauges = [
         ("pifinder_differ_queue_length{lane=\"demand\"}", app.demand.lock().unwrap().len() as f64),
@@ -2006,6 +2095,7 @@ async fn get_metrics(State(app): State<Arc<App>>) -> Response {
         ("pifinder_differ_blob_bytes", blob_bytes as f64),
         ("pifinder_differ_blob_files", blob_files as f64),
         ("pifinder_differ_update_results_bytes", app.update_results.lock().unwrap().bytes() as f64),
+        ("pifinder_differ_update_diagnostics_bytes", diagnostics_bytes as f64),
         ("pifinder_differ_upstream_known", app.upstream_mem.lock().unwrap().len() as f64),
     ];
     let mut typed_g: HashSet<&str> = HashSet::new();
@@ -2139,6 +2229,11 @@ async fn main() -> Result<()> {
             path: state_dir.join("update-results.jsonl"),
             max_bytes: MAX_UPDATE_RESULTS_FILE,
         }),
+        diagnostics: Mutex::new(DiagnosticsStore {
+            dir: state_dir.join("update-diagnostics"),
+            max_bytes: MAX_DIAGNOSTICS_BYTES,
+            max_age: DIAGNOSTICS_MAX_AGE,
+        }),
         nar_cache_max,
         attic_url,
         attic_db,
@@ -2169,12 +2264,15 @@ async fn main() -> Result<()> {
     for upstream in &app.upstreams {
         std::fs::create_dir_all(&upstream.dir)?;
     }
+    std::fs::create_dir_all(&app.diagnostics.lock().unwrap().dir)?;
     // Stale workdirs from a previous crash.
     if let Ok(rd) = std::fs::read_dir(&app.tmp_dir) {
         for entry in rd.flatten() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
     }
+
+    tokio::spawn(prune_diagnostics_loop(app.clone()));
 
     let refines = requeue_refines(&app);
     for _ in 0..workers {
@@ -2202,6 +2300,10 @@ async fn main() -> Result<()> {
         .route(
             "/update-result",
             post(post_update_result).layer(DefaultBodyLimit::max(MAX_UPDATE_RESULT_BODY)),
+        )
+        .route(
+            "/update-diagnostics",
+            post(post_update_diagnostics).layer(DefaultBodyLimit::max(MAX_DIAGNOSTICS_BODY)),
         )
         .route("/warm", post(post_warm))
         .route("/blobs/:name", get(get_blob))
@@ -2394,6 +2496,38 @@ mod tests {
         results.max_bytes = results.bytes();
         assert!(results.append(7, &serde_json::json!({})).is_err());
         assert_eq!(results.bytes(), text.len() as u64);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn diagnostics_store_keeps_the_newest_records_up_to_its_limits() {
+        let dir = std::env::temp_dir().join(format!("differ-diagnostics-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let hour = Duration::from_secs(3600);
+        let store = DiagnosticsStore { dir: dir.clone(), max_bytes: 10, max_age: hour };
+        let start = SystemTime::now();
+        let path = |sha256: &str| dir.join(format!("{sha256}.txt"));
+        let set_age = |sha256: &str, minutes: u32| {
+            let file = std::fs::File::options().write(true).open(path(sha256)).unwrap();
+            file.set_modified(start - Duration::from_secs(60) * minutes).unwrap();
+        };
+
+        // The same record twice is one file. Any bytes are a record.
+        let first = store.store(b"aa\xff\xfe").unwrap();
+        assert_eq!(first, hex::encode(Sha256::digest(b"aa\xff\xfe")));
+        assert_eq!(store.store(b"aa\xff\xfe").unwrap(), first);
+        assert_eq!(dir_bytes(&dir), (1, 4));
+
+        // Over the size limit: the oldest one goes.
+        set_age(&first, 20);
+        let second = store.store(b"bbbb").unwrap();
+        set_age(&second, 10);
+        let third = store.store(b"cccc").unwrap();
+        assert!(!path(&first).exists() && path(&second).exists() && path(&third).exists());
+
+        // Over the age limit.
+        store.prune(start + Duration::from_secs(55 * 60)).unwrap();
+        assert!(!path(&second).exists() && path(&third).exists());
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -456,17 +456,21 @@ fn with_db<T>(app: &App, f: impl FnOnce(&Connection) -> rusqlite::Result<T>) -> 
     }
 }
 
+/// The objects of one store path hash. The index of `object` starts with
+/// cache_id, so the query must take the caches first. CROSS JOIN keeps that
+/// order in SQLite. With a plain JOIN, SQLite read the full table for each
+/// path: 24 ms instead of 0.3 ms with 17,000 objects.
+const OBJECT_SQL: &str = "SELECT o.store_path, o.\"references\", o.deriver, o.nar_id,
+            n.nar_size, c.name
+     FROM cache c
+     CROSS JOIN object o ON o.cache_id = c.id
+     JOIN nar n ON n.id = o.nar_id
+     WHERE o.store_path_hash = ?1 AND c.deleted_at IS NULL";
+
 /// Look up a store path hash in the allowed caches, first cache wins.
 fn attic_object(app: &App, sph: &str) -> Result<Option<StoreObject>> {
     with_db(app, |conn| {
-        let mut stmt = conn.prepare_cached(
-            "SELECT o.store_path, o.\"references\", o.deriver, o.nar_id,
-                    n.nar_size, c.name
-             FROM object o
-             JOIN nar n ON n.id = o.nar_id
-             JOIN cache c ON c.id = o.cache_id
-             WHERE o.store_path_hash = ?1 AND c.deleted_at IS NULL",
-        )?;
+        let mut stmt = conn.prepare_cached(OBJECT_SQL)?;
         let rows: Vec<(String, String, Option<String>, i64, i64, String)> = stmt
             .query_map([sph], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
@@ -762,10 +766,32 @@ fn session_target(obj: &StoreObject) -> bool {
     }
 }
 
-/// Full runtime closure of a toplevel as full store paths. See
-/// closure_sized.
+/// The closure of a toplevel, from memory after the first walk: it never
+/// changes. A warm run thus prepares the reply of /update-start. None when
+/// the toplevel is not in our cache.
+async fn toplevel_closure(app: &App, sph: &str) -> Result<Option<ToplevelClosure>> {
+    if let Some(c) = app.closures.lock().unwrap().get(sph) {
+        return Ok(Some(c.clone()));
+    }
+    let paths = closure_sized(app, sph).await?;
+    if paths.is_empty() {
+        return Ok(None);
+    }
+    let hashes: HashSet<String> =
+        paths.iter().filter_map(|(p, _)| split_store_path(p)).map(|(h, _)| h).collect();
+    let entry = ToplevelClosure { hashes: Arc::new(hashes), paths: Arc::new(paths) };
+    let mut closures = app.closures.lock().unwrap();
+    if closures.len() >= MAX_CLOSURES {
+        closures.clear();
+    }
+    closures.insert(sph.to_string(), entry.clone());
+    Ok(Some(entry))
+}
+
+/// The store paths of toplevel_closure. Empty when it is not in our cache.
 async fn closure(app: &App, toplevel_sph: &str) -> Result<Vec<String>> {
-    Ok(closure_sized(app, toplevel_sph).await?.into_iter().map(|(p, _)| p).collect())
+    let closure = toplevel_closure(app, toplevel_sph).await?;
+    Ok(closure.map_or_else(Vec::new, |c| c.paths.iter().map(|(p, _)| p.clone()).collect()))
 }
 
 /// Full runtime closure of a toplevel, walked via `references`, one level
@@ -1461,29 +1487,12 @@ async fn post_update_start(
     let Some((sph, _)) = split_store_path(&req.target_toplevel) else {
         return (StatusCode::BAD_REQUEST, "not a store path").into_response();
     };
-    // A toplevel's closure never changes, so it is walked once.
-    let cached = app.closures.lock().unwrap().get(&sph).cloned();
-    let closure = match cached {
-        Some(c) => c,
-        None => {
-            let paths = match closure_sized(&app, &sph).await {
-                Ok(c) if !c.is_empty() => c,
-                Ok(_) => return (StatusCode::NOT_FOUND, "toplevel not in cache").into_response(),
-                Err(e) => {
-                    log(&format!("update-start failed: {e:#}"));
-                    return StatusCode::INTERNAL_SERVER_ERROR.into_response();
-                }
-            };
-            let hashes: Arc<HashSet<String>> = Arc::new(
-                paths.iter().filter_map(|(p, _)| split_store_path(p)).map(|(h, _)| h).collect(),
-            );
-            let entry = ToplevelClosure { hashes, paths: Arc::new(paths) };
-            let mut closures = app.closures.lock().unwrap();
-            if closures.len() >= MAX_CLOSURES {
-                closures.clear();
-            }
-            closures.insert(sph.clone(), entry.clone());
-            entry
+    let closure = match toplevel_closure(&app, &sph).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return (StatusCode::NOT_FOUND, "toplevel not in cache").into_response(),
+        Err(e) => {
+            log(&format!("update-start failed: {e:#}"));
+            return StatusCode::INTERNAL_SERVER_ERROR.into_response();
         }
     };
     let budget = 2 * closure.hashes.len() as i64 + SESSION_SLACK;
@@ -2425,6 +2434,40 @@ mod tests {
         for url in ["../x.nar", "/nar/x.nar", "https://evil/x.nar", ""] {
             assert!(parse_narinfo(&narinfo(H, url), H, &nixos).is_none(), "{url}");
         }
+    }
+
+    #[test]
+    fn object_query_uses_the_index() {
+        // The tables and the index of atticd, with the columns of the query.
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE cache (id INTEGER PRIMARY KEY, name TEXT, deleted_at TEXT);
+             CREATE TABLE nar (id INTEGER PRIMARY KEY, nar_size INTEGER);
+             CREATE TABLE object (id INTEGER PRIMARY KEY, cache_id INTEGER, nar_id INTEGER,
+                 store_path_hash TEXT, store_path TEXT, \"references\" TEXT, deriver TEXT);
+             CREATE UNIQUE INDEX \"idx-object-cache-hash\" ON object (cache_id, store_path_hash);
+             INSERT INTO cache VALUES (1, 'pifinder', NULL), (2, 'old', '2026-01-01');
+             INSERT INTO nar VALUES (7, 42);
+             INSERT INTO object VALUES (1, 1, 7, 'h1', '/nix/store/h1-a', '[]', NULL),
+                 (2, 1, 7, 'h2', '/nix/store/h2-b', '[]', NULL),
+                 (3, 2, 7, 'h1', '/nix/store/h1-a', '[]', NULL);",
+        )
+        .unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {OBJECT_SQL}")).unwrap();
+        let plan: Vec<String> = stmt
+            .query_map(["h1"], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(plan.iter().any(|l| l.starts_with("SEARCH o USING INDEX")), "{plan:?}");
+        // One row: the deleted cache does not count.
+        let mut stmt = conn.prepare(OBJECT_SQL).unwrap();
+        let rows: Vec<(String, i64, String)> = stmt
+            .query_map(["h1"], |r| Ok((r.get(0)?, r.get(4)?, r.get(5)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(rows, [("/nix/store/h1-a".to_string(), 42, "pifinder".to_string())]);
     }
 
     #[test]

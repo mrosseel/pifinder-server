@@ -143,7 +143,7 @@ in
 
       hubs = lib.mkOption {
         type = lib.types.listOf lib.types.str;
-        default = [ "PR#379" ];
+        default = [ "PR#379" "PR#700" ];
         description = ''
           Manifest labels (without the commit suffix) that devices switch
           to and from often. The warm service also makes the patches

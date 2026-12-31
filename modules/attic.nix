@@ -136,6 +136,13 @@ in
       enable = true;
       environmentFile = "/var/lib/atticd/env";
 
+      # atticd gets a NAR from S3 in chunks of about 64 KB, 2 at a time. The
+      # reply time of S3 us-west-1 is about 0.16 s from Europe, so that is
+      # 0.8 MB/s for each NAR. With 16 at a time, it is up to 8 times faster.
+      package = pkgs.attic-server.overrideAttrs (old: {
+        patches = (old.patches or [ ]) ++ [ ./attic-parallel-chunks.patch ];
+      });
+
       settings = {
         listen = loopback;
 
